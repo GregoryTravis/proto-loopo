@@ -1,9 +1,8 @@
 Loopo: Beat-synchronized loop sampler plugin
-
-====
+<<<<<<< HEAD
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/GregoryTravis/loopo/master/images/loopo.gif">
+  <img src="https://github.com/GregoryTravis/proto-loopo/blob/main/images/loopo.gif">
 </p>
 
 Loopo is a sampler with a very simple twist: it does not start playing a sample
