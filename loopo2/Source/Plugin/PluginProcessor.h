@@ -32,7 +32,11 @@ public:
 
     //==========================================================================
     // AudioProcessor
+   #ifdef JucePlugin_Name
+    const juce::String getName() const override              { return JucePlugin_Name; }   // Loopo2 or Loopo2Dev
+   #else
     const juce::String getName() const override              { return "Loopo2"; }
+   #endif
     bool acceptsMidi() const override                         { return true; }
     bool producesMidi() const override                        { return false; }
     bool isMidiEffect() const override                        { return false; }

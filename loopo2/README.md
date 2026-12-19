@@ -11,20 +11,32 @@ changes.
 ## Build
 
 ```bash
-./build.sh            # Debug: plugin + tools + tests (never installs)
+./build.sh            # dev build (Loopo2Dev): plugin + tools + tests, in build/ (never installs)
+./build.sh --release  # release build (Loopo2), in build-release/
 ./build.sh --test     # ... and run the whole test suite
+./build.sh --install  # also copy the .component/.vst3 into ~/Library/Audio/Plug-Ins
 ./build.sh --install --auval   # install, then Apple's AU validator (auval -strict)
-./build.sh --release  # Release, in build-release/
-./build.sh --install  # also copy Loopo2.component/.vst3 into ~/Library/Audio/Plug-Ins
+./build.sh --debug    # unoptimized dev build for a debugger, in build-debug/
 ./build.sh --xcode    # generate build-xcode/Loopo2.xcodeproj
 ```
 
+Every build is optimized. Dev and release builds differ only in identity,
+so installing a dev build never replaces an installed Loopo2, and both can
+be loaded in Logic at once:
+
+| | name | AU | bundle ID |
+|---|---|---|---|
+| dev | Loopo2Dev | `aumu Lp2D Mrtl` | `com.mrt.loopo2dev` |
+| release | Loopo2 | `aumu Lop2 Mrtl` | `com.mrt.loopo2` |
+
+Logic keeps them apart: a Logic project or setting made with one doesn't
+load into the other. Our own `.loopo2` preset files work in both.
+
 Needs CMake ≥ 3.22, Ninja, and JUCE 8 at `~/JUCE` (override with
 `-DJUCE_DIR=...`). Plugin bundles land in
-`build/Loopo2_artefacts/<Config>/{AU,VST3,Standalone}/`.
-
-Identity (distinct from v1, so both can be installed): AU `aumu Lop2 Mrtl`,
-shown as "MRT: Loopo2", bundle ID `com.mrt.loopo2`.
+`<build dir>/Loopo2_artefacts/Release/{AU,VST3,Standalone}/`. Both
+identities differ from v1 (`aumu Pp2g Manu`, "SamplerPlugin"), so v1 stays
+installed alongside.
 
 ## Command-line rendering and tests
 
@@ -32,7 +44,7 @@ shown as "MRT: Loopo2", bundle ID `com.mrt.loopo2`.
 transport driven by the MIDI file's tempo map, and writes a WAV:
 
 ```bash
-R=build/loopo2-render_artefacts/Debug/loopo2-render
+R=build/loopo2-render_artefacts/Release/loopo2-render
 $R make-fixtures /tmp/fx                                   # test loops + MIDI files
 $R --midi /tmp/fx/basic.mid --loop C2=/tmp/fx/loop-a.wav --loop D2=/tmp/fx/loop-b.wav --out out.wav
 $R --loop-dir ~/loopo-banks/x/loops --midi song.mid --buses 16 --out all-buses.wav
@@ -65,6 +77,12 @@ diffs two renders (the skips line up renders that started at different times).
   overlapping parts must be identical.
 
 `auval` isn't part of ctest: it only sees installed AUs (`./build.sh --install --auval`).
+
+Golden audio comes from the real banks in `~/loopo-banks` (every
+subdirectory with a `loops/` folder; set `-DLOOPO2_BANKS_DIR=...`): the
+scenarios use one bank (`-DLOOPO2_SCENARIO_BANK=clyde-stubblefield`), and
+`golden-bank-<name>` tours each bank. Banks are found when CMake configures.
+If a bank's files change, regenerate its golden.
 
 Goldens and test loops (`Tests/golden/`, `Tests/loops/`) are not committed
 yet; a missing golden is written on the first run. After an intended change

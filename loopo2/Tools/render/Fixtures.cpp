@@ -121,6 +121,17 @@ namespace
     }
 }
 
+namespace
+{
+    std::vector<Note> tourNotes()
+    {
+        std::vector<Note> notes;
+        for (int i = 0; i < 32; ++i)
+            notes.push_back ({ 48 + i, (double) i, (double) i + 3.0 });
+        return notes;
+    }
+}
+
 bool writeFixtures (const juce::File& dir, juce::String& error)
 {
     if (! dir.createDirectory())
@@ -149,7 +160,11 @@ bool writeFixtures (const juce::File& dir, juce::String& error)
         // tempo only changes after beat 8, so every start lands on whole
         // samples (120 bpm at 16 kHz = 8000 samples per beat).
         && writeMidi (dir.getChildFile ("offsets.mid"), { { 0.0, 120.0 }, { 8.0, 90.0 } },
-                      { { 48, 3.0, 11.0 }, { 50, 4.5, 9.5 }, { 52, 9.0, 12.0 } }, error);
+                      { { 48, 3.0, 11.0 }, { 50, 4.5, 9.5 }, { 52, 9.0, 12.0 } }, error)
+        // Bank tour: each of up to 32 loops (C2 upward) in turn, one per
+        // beat, 3 beats long (so 3 overlap), through three tempo changes.
+        && writeMidi (dir.getChildFile ("tour.mid"), { { 0.0, 120.0 }, { 10.0, 96.0 }, { 21.0, 140.0 }, { 30.0, 110.0 } },
+                      tourNotes(), error);
 }
 
 } // namespace loopo2::render

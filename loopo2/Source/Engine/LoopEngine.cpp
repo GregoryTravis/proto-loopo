@@ -171,6 +171,29 @@ void LoopEngine::renderSegment (const LoopTable& table, double globalSpeed, cons
         const float* srcL = sample->audio.getReadPointer (0);
         const float* srcR = sample->getNumChannels() > 1 ? sample->audio.getReadPointer (1) : srcL;
 
+        // Reads the loop at `phase` (0 <= phase < 1). Every index is wrapped
+        // and clamped into [0, n), whatever the phase.
+        auto readAt = [&] (double ph, float& l, float& r) noexcept
+        {
+            const double pos = ph * (double) n;
+            int i0 = (int) pos;
+            if (i0 >= n) i0 = n - 1;
+            if (i0 < 0)  i0 = 0;
+            double fracPart = pos - (double) i0;
+            if (! (fracPart >= 0.0)) fracPart = 0.0;
+            float t = (float) fracPart;
+            if (t >= 1.0f)   // rounded up to the next sample (or pos was past the end)
+            {
+                t = 0.0f;
+                i0 = i0 + 1 >= n ? 0 : i0 + 1;
+            }
+            const int im1 = i0 == 0 ? n - 1 : i0 - 1;
+            const int i1  = i0 + 1 >= n ? 0 : i0 + 1;
+            const int i2  = i1 + 1 >= n ? 0 : i1 + 1;
+            l = hermite (srcL[im1], srcL[i0], srcL[i1], srcL[i2], t);
+            r = hermite (srcR[im1], srcR[i0], srcR[i1], srcR[i2], t);
+        };
+
         const double speed = globalSpeed * speedForIndex (slot.speedIndex);
         double phase = loopPhaseAt (segmentStartBeat, speed);
         const double phaseStep = bps * speed / kBeatsPerLoop;
@@ -192,18 +215,11 @@ void LoopEngine::renderSegment (const LoopTable& table, double globalSpeed, cons
                 }
             }
 
-            // Position in the source. Indices wrap: the loop is cyclic.
-            const double pos = phase * (double) n;
-            int i0 = (int) pos;
-            if (i0 >= n) i0 = n - 1;
-            if (i0 < 0)  i0 = 0;
-            const float t = (float) (pos - (double) i0);
-            const int im1 = i0 == 0 ? n - 1 : i0 - 1;
-            const int i1  = i0 + 1 >= n ? 0 : i0 + 1;
-            const int i2  = i1 + 1 >= n ? 0 : i1 + 1;
+            float l, r;
+            readAt (phase, l, r);
 
-            const float l = hermite (srcL[im1], srcL[i0], srcL[i1], srcL[i2], t) * gain;
-            const float r = hermite (srcR[im1], srcR[i0], srcR[i1], srcR[i2], t) * gain;
+            l *= gain;
+            r *= gain;
 
             if (outR != nullptr)
             {

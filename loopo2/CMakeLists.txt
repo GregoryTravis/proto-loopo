@@ -13,6 +13,29 @@ add_subdirectory("${JUCE_DIR}" "${CMAKE_BINARY_DIR}/JUCE")
 # Off by default: a normal build never touches ~/Library/Audio/Plug-Ins.
 option(LOOPO2_INSTALL "Copy the plugin into ~/Library/Audio/Plug-Ins after building" OFF)
 
+# Always optimized: dev and release builds differ only in identity.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+# Identity. "dev" builds are a separate plugin ("Loopo2Dev", code Lp2D), so
+# installing one never replaces the real Loopo2, and both can be loaded in
+# Logic at once. Release builds are "Loopo2" (code Lop2).
+set(LOOPO2_IDENTITY "dev" CACHE STRING "Plugin identity: dev or release")
+set_property(CACHE LOOPO2_IDENTITY PROPERTY STRINGS dev release)
+if(LOOPO2_IDENTITY STREQUAL "release")
+    set(LOOPO2_NAME "Loopo2")
+    set(LOOPO2_PLUGIN_CODE "Lop2")
+    set(LOOPO2_BUNDLE_ID "com.mrt.loopo2")
+elseif(LOOPO2_IDENTITY STREQUAL "dev")
+    set(LOOPO2_NAME "Loopo2Dev")
+    set(LOOPO2_PLUGIN_CODE "Lp2D")
+    set(LOOPO2_BUNDLE_ID "com.mrt.loopo2dev")
+else()
+    message(FATAL_ERROR "LOOPO2_IDENTITY must be dev or release, not '${LOOPO2_IDENTITY}'")
+endif()
+message(STATUS "Loopo2: building as ${LOOPO2_NAME} (aumu ${LOOPO2_PLUGIN_CODE} Mrtl), ${CMAKE_BUILD_TYPE}")
+
 # Everything except the plugin wrapper and the editor. Compiled into the
 # plugin and into the command-line tools/tests, so those don't need a host.
 set(LOOPO2_CORE_SOURCES
@@ -40,15 +63,18 @@ set(LOOPO2_COMMON_DEFS
 
 # ---------------------------------------------------------------------------
 # The plugin. Identity is deliberately different from v1 ("SamplerPlugin",
-# manufacturer "Manu") so it installs alongside it.
+# manufacturer "Manu") so it installs alongside it. The AU export prefix
+# differs per identity too: both bundles can be loaded into one Logic
+# process, and their Objective-C class names must not clash.
 juce_add_plugin(Loopo2
-    PRODUCT_NAME "Loopo2"
-    PLUGIN_NAME "Loopo2"
+    PRODUCT_NAME "${LOOPO2_NAME}"
+    PLUGIN_NAME "${LOOPO2_NAME}"
     COMPANY_NAME "MRT"
-    BUNDLE_ID "com.mrt.loopo2"
+    BUNDLE_ID "${LOOPO2_BUNDLE_ID}"
     DESCRIPTION "Beat-synchronized loop sampler"
     PLUGIN_MANUFACTURER_CODE Mrtl
-    PLUGIN_CODE Lop2
+    PLUGIN_CODE ${LOOPO2_PLUGIN_CODE}
+    AU_EXPORT_PREFIX ${LOOPO2_NAME}AU
     FORMATS AU VST3 Standalone
     IS_SYNTH TRUE
     NEEDS_MIDI_INPUT TRUE

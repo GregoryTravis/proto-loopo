@@ -52,10 +52,11 @@ Rendering:
   --bits N               16, 24 or 32 (float) (default 32)
   --plugin au|vst3|PATH  render through a real plugin binary instead of the
                          built-in processor. "au" / "vst3" = this build's
-                         Loopo2.component / Loopo2.vst3. An AU bundle is
+                         .component / .vst3 (Loopo2 or Loopo2Dev). An AU bundle is
                          registered in this process only ("fake install"),
                          so it needn't be installed.
   --verbose              print what the processor reports (buses, state size)
+  --require-audio        fail (exit 3) if every output bus is silent
   --snapshot-ui FILE     draw the plugin window (with this state) to a PNG;
                          --out is then optional
   --ui-size WxH          window size for --snapshot-ui (default 720x620)
@@ -209,7 +210,7 @@ int main (int argc, char* argv[])
     double startBeat = -4.0, seconds = -1.0, tail = 1.0, sampleRate = 44100.0, noMidiBpm = 120.0;
     int block = 512, buses = 1, bits = 32;
     bool stopped = false;
-    bool verbose = false;
+    bool verbose = false, requireAudio = false;
     juce::File snapshotFile;
     int uiWidth = 720, uiHeight = 620;
 
@@ -247,6 +248,7 @@ int main (int argc, char* argv[])
         else if (a == "--bpm")          noMidiBpm = next().getDoubleValue();
         else if (a == "--stopped")      stopped = true;
         else if (a == "--verbose")      verbose = true;
+        else if (a == "--require-audio") requireAudio = true;
         else if (a == "--snapshot-ui")  snapshotFile = cwd.getChildFile (next());
         else if (a == "--ui-size")
         {
@@ -481,7 +483,10 @@ int main (int argc, char* argv[])
         info.setPpqPosition (beat);
         info.setTimeInSamples ((juce::int64) std::llround (t * sampleRate));
         info.setTimeInSeconds (t);
-        info.setBpm (timeline.bpmAtBeat (beat));
+        // Tempo from the middle of the block: blocks are split at tempo
+        // changes, and at the exact start, rounding can land on the previous
+        // segment (e.g. beat 29.9999999 instead of 30).
+        info.setBpm (timeline.bpmAtBeat (timeline.beatAtSeconds (t + 0.5 * len / sampleRate)));
         info.setTimeSignature (juce::AudioPlayHead::TimeSignature { 4, 4 });
         if (stopped)
         {
@@ -526,5 +531,14 @@ int main (int argc, char* argv[])
     const auto status = builder.getStatus();
     if (status.isNotEmpty())
         std::cout << "state: " << status << std::endl;
+
+    if (requireAudio)
+    {
+        for (int ch = 0; ch < outChannels; ++ch)
+            if (output.getMagnitude (ch, 0, totalSamples) > 0.0f)
+                return 0;
+        std::cerr << "loopo2-render: output is silent (--require-audio)" << std::endl;
+        return 3;
+    }
     return 0;
 }

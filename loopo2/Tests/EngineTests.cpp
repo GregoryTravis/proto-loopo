@@ -215,6 +215,82 @@ public:
             expect (silent.getMagnitude (0, 256) == 0.0f);
         }
 
+        beginTest ("every block snaps to the host's position: beats line up exactly");
+        {
+            // The host's tempo drops from 120 to 60 bpm 100 samples into a
+            // block, which it can't express. The next block must start exactly
+            // where the host says (a jump in the read position is accepted),
+            // so the loop's beats line up with the bar's from then on.
+            EngineRig rig (kSr);
+            rig.table.slots[48].sample = rampLoop();
+            constexpr int block = 512;
+            const double changeAt = 3.0 * block + 100.0;
+            auto trueBeat = [&] (double sample)
+            {
+                return sample <= changeAt ? sample * (120.0 / 60.0 / kSr)
+                                          : changeAt * (120.0 / 60.0 / kSr) + (sample - changeAt) * (60.0 / 60.0 / kSr);
+            };
+            for (int b = 0; b < 10; ++b)
+            {
+                const double start = (double) b * block;
+                auto chunk = rig.render (block, EngineRig::playingAt (trueBeat (start), start <= changeAt ? 120.0 : 60.0),
+                                         b == 0 ? EngineRig::noteOn (48) : juce::MidiBuffer());
+                if (b >= 4)
+                {
+                    expectWithinAbsoluteError ((double) chunk.getSample (0, 0), frac (trueBeat (start) / 4.0), 1e-4,
+                                               "block " + juce::String (b) + " starts at the host's position");
+                    expectWithinAbsoluteError ((double) chunk.getSample (0, 300), frac (trueBeat (start + 300) / 4.0), 1e-4);
+                }
+            }
+
+            // A relocation lands exactly too.
+            auto out = rig.render (512, EngineRig::playingAt (37.0, 120.0));
+            expectWithinAbsoluteError ((double) out.getSample (0, 0), frac (37.0 / 4.0), 1e-4);
+        }
+
+        beginTest ("random tempos, positions, block sizes and speeds: always finite and in range");
+        {
+            juce::Random rng (1234);
+            for (int run = 0; run < 20; ++run)
+            {
+                EngineRig rig (rng.nextBool() ? 44100.0 : 8000.0 + rng.nextInt (184000));
+                rig.table.slots[48].sample = makeRawLoop (1 + rng.nextInt (5000), 2, [] (int, int) { return 0.25; });
+                rig.table.slots[50].sample = makeRawLoop (1 + rng.nextInt (3), 1, [] (int, int) { return 0.25; });
+                rig.table.slots[50].speedIndex = rng.nextInt (kNumSpeeds);
+                double beat = (rng.nextDouble() - 0.5) * 1.0e6;
+                bool ok = true;
+                for (int b = 0; b < 300 && ok; ++b)
+                {
+                    TransportInfo t;
+                    t.isPlaying = rng.nextInt (10) != 0;
+                    const int pick = rng.nextInt (12);
+                    if (pick == 0)      beat = (rng.nextDouble() - 0.5) * 1.0e12;           // absurd
+                    else if (pick == 1) beat = std::numeric_limits<double>::quiet_NaN();
+                    else if (pick == 2) beat = (rng.nextDouble() - 0.5) * 100.0;            // relocate
+                    else                beat += rng.nextDouble() * 0.2;                     // normal-ish
+                    t.ppqPosition = beat;
+                    if (std::isnan (beat)) beat = 0.0;
+                    const int bpmPick = rng.nextInt (6);
+                    t.bpm = bpmPick == 0 ? 0.0 : bpmPick == 1 ? 1.0e9 : bpmPick == 2 ? -50.0 : 1.0 + rng.nextDouble() * 1999.0;
+                    juce::MidiBuffer midi;
+                    if (b == 0)
+                    {
+                        midi.addEvent (juce::MidiMessage::noteOn (1, 48, (juce::uint8) 100), 0);
+                        midi.addEvent (juce::MidiMessage::noteOn (1, 50, (juce::uint8) 100), 0);
+                    }
+                    const double speeds[] = { 1.0, 0.25, 4.0, 0.0, -1.0, std::numeric_limits<double>::infinity() };
+                    auto out = rig.render (1 + rng.nextInt (2048), t, midi, speeds[rng.nextInt (6)]);
+                    for (int ch = 0; ch < 2 && ok; ++ch)
+                        for (int i = 0; i < out.getNumSamples() && ok; ++i)
+                        {
+                            const float v = out.getSample (ch, i);
+                            ok = std::isfinite (v) && std::abs (v) <= 0.5f + 1e-5f;   // two loops of 0.25
+                        }
+                }
+                expect (ok, "run " + juce::String (run) + ": output finite and bounded");
+            }
+        }
+
         beginTest ("tiny loops (1-3 samples) don't read out of range");
         {
             for (int n = 1; n <= 3; ++n)
