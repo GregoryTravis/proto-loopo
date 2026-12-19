@@ -1,0 +1,9 @@
+# Generated
+build/
+build-*/
+
+# Test audio is not committed yet (the repo root already ignores *.wav, which
+# covers Tests/golden/). Make it explicit here, including other formats, for
+# when real loops are added for testing.
+Tests/golden/
+Tests/loops/

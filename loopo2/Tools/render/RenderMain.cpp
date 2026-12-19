@@ -1,0 +1,494 @@
+// loopo2-render: run MIDI through Loopo2 offline and write the audio to a WAV.
+//
+// Drives the processor the way a host would: block by block, with a fake
+// playhead (tempo, beat position, playing/stopped) derived from the MIDI
+// file's tempo map. That makes tempo changes, count-ins and negative times
+// scriptable, which a GUI host can't do reproducibly.
+
+#include "Plugin/PluginProcessor.h"
+#include "render/Fixtures.h"
+#include "render/HostedState.h"
+#include "render/MidiTimeline.h"
+
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <iostream>
+
+using namespace loopo2;
+
+namespace
+{
+
+const char* const kUsage = R"(usage:
+  loopo2-render [options] --out out.wav
+  loopo2-render make-fixtures <dir>
+
+What to play:
+  --midi FILE            MIDI file (notes + tempo map). Without it: no notes, 120 bpm.
+  --hold NOTE            note-on at the very start of the render (repeatable)
+  --start-beat B         beat where the render starts; negative = count-in (default 0)
+  --seconds S            render length (default: last MIDI event + tail)
+  --tail S               extra time after the last event (default 1)
+  --stopped              transport stopped (plugin free-runs) instead of playing
+  --bpm X                tempo when there is no MIDI file
+
+Plugin state:
+  --state FILE           start from a saved state / .loopo2 preset
+  --loop NOTE=FILE       put an audio file on a note (repeatable). NOTE: 48 or C2
+                         (Logic naming, middle C = C3)
+  --loop-dir DIR[@NOTE]  load a folder as a bank, sorted by name, from NOTE (default C2/48)
+  --route NOTE=BUS       output bus 1..16 for a note's loop
+  --speed NOTE=X         per-loop speed: 1/4x 1/2x 1x 2x 4x
+  --global-speed X       global speed: 1/4x 1/2x 1x 2x 4x
+  --save-state FILE      write the resulting state (a .loopo2 preset)
+
+Rendering:
+  --out FILE             output WAV
+  --buses N              stereo buses to write: 1 = main only, 16 = all (default 1)
+  --sr RATE              sample rate (default 44100)
+  --block N              block size (default 512)
+  --bits N               16, 24 or 32 (float) (default 32)
+  --plugin PATH          host a built plugin (.vst3, or an installed .component)
+                         instead of the built-in processor
+  --verbose              print what the processor reports (buses, state size)
+  --snapshot-ui FILE     draw the plugin window (with this state) to a PNG;
+                         --out is then optional
+  --ui-size WxH          window size for --snapshot-ui (default 720x620)
+)";
+
+int fail (const juce::String& message)
+{
+    std::cerr << "loopo2-render: " << message << std::endl;
+    return 1;
+}
+
+// "48", "C2", "c#3", "Eb-1" -> MIDI note (middle C = C3 = 60). -1 if invalid.
+int parseNote (const juce::String& text)
+{
+    const auto s = text.trim();
+    if (s.containsOnly ("0123456789"))
+    {
+        const int n = s.getIntValue();
+        return juce::isPositiveAndBelow (n, 128) ? n : -1;
+    }
+
+    static const int semis[] = { 9, 11, 0, 2, 4, 5, 7 };   // A B C D E F G
+    const auto letter = juce::CharacterFunctions::toUpperCase (s[0]);
+    if (letter < 'A' || letter > 'G')
+        return -1;
+    int semitone = semis[letter - 'A'];
+    int i = 1;
+    if (s[i] == '#') { ++semitone; ++i; }
+    else if (s[i] == 'b') { --semitone; ++i; }
+    const auto octaveText = s.substring (i);
+    if (octaveText.isEmpty() || ! octaveText.trimCharactersAtStart ("-").containsOnly ("0123456789"))
+        return -1;
+    const int note = (octaveText.getIntValue() + 2) * 12 + semitone;
+    return juce::isPositiveAndBelow (note, 128) ? note : -1;
+}
+
+int parseSpeed (const juce::String& text)
+{
+    const auto s = text.trim().toLowerCase().trimCharactersAtEnd ("x");
+    for (int i = 0; i < kNumSpeeds; ++i)
+    {
+        const auto name = juce::String (kSpeedNames[i]).toLowerCase().trimCharactersAtEnd ("x");
+        if (s == name || (s.containsOnly ("0123456789.") && std::abs (s.getDoubleValue() - kSpeedValues[(size_t) i]) < 1e-9))
+            return i;
+    }
+    return -1;
+}
+
+bool splitAssignment (const juce::String& arg, juce::String& left, juce::String& right)
+{
+    const int eq = arg.indexOfChar ('=');
+    if (eq <= 0)
+        return false;
+    left = arg.substring (0, eq);
+    right = arg.substring (eq + 1);
+    return right.isNotEmpty();
+}
+
+struct FakePlayHead : public juce::AudioPlayHead
+{
+    PositionInfo info;
+    juce::Optional<PositionInfo> getPosition() const override { return info; }
+};
+
+std::unique_ptr<juce::AudioPluginInstance> hostPlugin (const juce::String& path, double sr, int block, juce::String& error)
+{
+    juce::AudioPluginFormatManager formats;
+    formats.addDefaultFormats();
+
+    juce::OwnedArray<juce::PluginDescription> types;
+    for (auto* format : formats.getFormats())
+        if (format->fileMightContainThisPluginType (path))
+            format->findAllTypesForFile (types, path);
+
+    if (types.isEmpty())
+    {
+        error = "No plugin found in " + path + " (AUs must be installed to be hosted; a .vst3 works from anywhere)";
+        return nullptr;
+    }
+
+    return formats.createPluginInstance (*types[0], sr, block, error);
+}
+
+bool writeWav (const juce::File& file, const juce::AudioBuffer<float>& audio, double sr, int bits, juce::String& error)
+{
+    file.deleteFile();
+    auto stream = file.createOutputStream();
+    if (stream == nullptr)
+    {
+        error = "Can't write " + file.getFullPathName();
+        return false;
+    }
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::AudioFormatWriter> writer (
+        wav.createWriterFor (stream.get(), sr, (unsigned int) audio.getNumChannels(), bits, {}, 0));
+    if (writer == nullptr)
+    {
+        error = "Can't create a " + juce::String (bits) + "-bit WAV writer";
+        return false;
+    }
+    stream.release();
+    return writer->writeFromAudioSampleBuffer (audio, 0, audio.getNumSamples());
+}
+
+} // namespace
+
+int main (int argc, char* argv[])
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+
+    juce::StringArray args;
+    for (int i = 1; i < argc; ++i)
+        args.add (juce::CharPointer_UTF8 (argv[i]));
+
+    if (args.isEmpty() || args.contains ("--help") || args.contains ("-h"))
+    {
+        std::cout << kUsage;
+        return args.isEmpty() ? 1 : 0;
+    }
+
+    if (args[0] == "make-fixtures")
+    {
+        if (args.size() < 2)
+            return fail ("make-fixtures needs a directory");
+        juce::String error;
+        const auto dir = juce::File::getCurrentWorkingDirectory().getChildFile (args[1]);
+        if (! render::writeFixtures (dir, error))
+            return fail (error);
+        std::cout << "Wrote fixtures to " << dir.getFullPathName() << std::endl;
+        return 0;
+    }
+
+    // ---- options
+    juce::File midiFile, stateFile, saveStateFile, outFile;
+    juce::String pluginPath;
+    std::vector<int> holdNotes;
+    std::vector<std::pair<int, juce::File>> loopFiles;
+    std::vector<std::pair<int, juce::File>> loopDirs;
+    std::vector<std::pair<int, int>> routes, speeds;
+    int globalSpeedIndex = -1;
+    double startBeat = 0.0, seconds = -1.0, tail = 1.0, sampleRate = 44100.0, noMidiBpm = 120.0;
+    int block = 512, buses = 1, bits = 32;
+    bool stopped = false;
+    bool verbose = false;
+    juce::File snapshotFile;
+    int uiWidth = 720, uiHeight = 620;
+
+    const auto cwd = juce::File::getCurrentWorkingDirectory();
+    for (int i = 0; i < args.size(); ++i)
+    {
+        const auto& a = args[i];
+        auto next = [&] () -> juce::String
+        {
+            if (i + 1 >= args.size())
+                return {};
+            return args[++i];
+        };
+
+        juce::String left, right;
+
+        if (a == "--midi")              midiFile = cwd.getChildFile (next());
+        else if (a == "--state")        stateFile = cwd.getChildFile (next());
+        else if (a == "--save-state")   saveStateFile = cwd.getChildFile (next());
+        else if (a == "--out")          outFile = cwd.getChildFile (next());
+        else if (a == "--plugin")       pluginPath = cwd.getChildFile (next()).getFullPathName();
+        else if (a == "--start-beat")   startBeat = next().getDoubleValue();
+        else if (a == "--seconds")      seconds = next().getDoubleValue();
+        else if (a == "--tail")         tail = next().getDoubleValue();
+        else if (a == "--sr")           sampleRate = next().getDoubleValue();
+        else if (a == "--block")        block = next().getIntValue();
+        else if (a == "--buses")        buses = next().getIntValue();
+        else if (a == "--bits")         bits = next().getIntValue();
+        else if (a == "--bpm")          noMidiBpm = next().getDoubleValue();
+        else if (a == "--stopped")      stopped = true;
+        else if (a == "--verbose")      verbose = true;
+        else if (a == "--snapshot-ui")  snapshotFile = cwd.getChildFile (next());
+        else if (a == "--ui-size")
+        {
+            const auto size = next();
+            uiWidth = size.upToFirstOccurrenceOf ("x", false, true).getIntValue();
+            uiHeight = size.fromFirstOccurrenceOf ("x", false, true).getIntValue();
+            if (uiWidth < 100 || uiHeight < 100) return fail ("bad --ui-size, e.g. 720x620");
+        }
+        else if (a == "--hold")
+        {
+            const int n = parseNote (next());
+            if (n < 0) return fail ("bad --hold note");
+            holdNotes.push_back (n);
+        }
+        else if (a == "--loop")
+        {
+            if (! splitAssignment (next(), left, right)) return fail ("--loop wants NOTE=FILE");
+            const int n = parseNote (left);
+            if (n < 0) return fail ("bad note in --loop: " + left);
+            loopFiles.emplace_back (n, cwd.getChildFile (right));
+        }
+        else if (a == "--loop-dir")
+        {
+            auto spec = next();
+            int n = Loopo2Processor::kDefaultFirstNote;
+            if (spec.containsChar ('@'))
+            {
+                n = parseNote (spec.fromLastOccurrenceOf ("@", false, false));
+                spec = spec.upToLastOccurrenceOf ("@", false, false);
+                if (n < 0) return fail ("bad note in --loop-dir");
+            }
+            loopDirs.emplace_back (n, cwd.getChildFile (spec));
+        }
+        else if (a == "--route")
+        {
+            if (! splitAssignment (next(), left, right)) return fail ("--route wants NOTE=BUS");
+            const int n = parseNote (left), bus = right.getIntValue();
+            if (n < 0 || bus < 1 || bus > kNumOutputBuses) return fail ("bad --route " + left + "=" + right);
+            routes.emplace_back (n, bus - 1);
+        }
+        else if (a == "--speed")
+        {
+            if (! splitAssignment (next(), left, right)) return fail ("--speed wants NOTE=SPEED");
+            const int n = parseNote (left), s = parseSpeed (right);
+            if (n < 0 || s < 0) return fail ("bad --speed " + left + "=" + right);
+            speeds.emplace_back (n, s);
+        }
+        else if (a == "--global-speed")
+        {
+            globalSpeedIndex = parseSpeed (next());
+            if (globalSpeedIndex < 0) return fail ("bad --global-speed");
+        }
+        else
+            return fail ("unknown option " + a + " (try --help)");
+    }
+
+    if (outFile == juce::File() && snapshotFile == juce::File())
+        return fail ("--out is required");
+    if (! (sampleRate >= 8000.0 && sampleRate <= 384000.0)) return fail ("bad --sr");
+    if (block < 1 || block > 65536) return fail ("bad --block");
+    if (buses < 1 || buses > kNumOutputBuses) return fail ("--buses must be 1..16");
+    if (bits != 16 && bits != 24 && bits != 32) return fail ("--bits must be 16, 24 or 32");
+
+    // ---- build the plugin state with the built-in processor
+    Loopo2Processor builder;
+
+    if (stateFile != juce::File())
+    {
+        juce::MemoryBlock data;
+        if (! stateFile.loadFileAsData (data))
+            return fail ("can't read " + stateFile.getFullPathName());
+        if (! state::deserialize (data.getData(), data.getSize()).snapshot.has_value())
+            return fail (stateFile.getFileName() + " is not a Loopo2 state/preset");
+        builder.setStateInformation (data.getData(), (int) data.getSize());
+    }
+
+    for (const auto& [firstNote, dir] : loopDirs)
+    {
+        int n = firstNote;
+        for (const auto& f : Loopo2Processor::getAudioFilesInFolder (dir))
+        {
+            if (n >= kNumNotes) break;
+            loopFiles.emplace_back (n++, f);
+        }
+    }
+
+    for (const auto& [note, file] : loopFiles)
+    {
+        auto result = loadLoopFromFile (file);
+        if (result.sample == nullptr)
+            return fail (result.error);
+        builder.setLoop (note, result.sample);
+    }
+    for (const auto& [note, bus] : routes)   builder.setLoopOutput (note, bus);
+    for (const auto& [note, s] : speeds)     builder.setLoopSpeed (note, s);
+    if (globalSpeedIndex >= 0)
+    {
+        auto* p = builder.getParameters().getParameter (Loopo2Processor::kGlobalSpeedParamId);
+        p->setValueNotifyingHost (p->convertTo0to1 ((float) globalSpeedIndex));
+    }
+
+    juce::MemoryBlock stateBlob;
+    builder.getStateInformation (stateBlob);
+
+    if (saveStateFile != juce::File())
+        if (! saveStateFile.replaceWithData (stateBlob.getData(), stateBlob.getSize()))
+            return fail ("can't write " + saveStateFile.getFullPathName());
+
+    if (snapshotFile != juce::File())
+    {
+        std::unique_ptr<juce::AudioProcessorEditor> editor (builder.createEditor());
+        editor->setSize (uiWidth, uiHeight);
+        const auto image = editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
+        snapshotFile.deleteFile();
+        juce::FileOutputStream png (snapshotFile);
+        juce::PNGImageFormat format;
+        if (! png.openedOk() || ! format.writeImageToStream (image, png))
+            return fail ("can't write " + snapshotFile.getFullPathName());
+        editor.reset();
+        std::cout << "Wrote " << snapshotFile.getFullPathName() << std::endl;
+        if (outFile == juce::File())
+            return 0;
+    }
+
+    // ---- the processor to render with
+    std::unique_ptr<juce::AudioPluginInstance> hosted;
+    juce::AudioProcessor* proc = &builder;
+    if (pluginPath.isNotEmpty())
+    {
+        juce::String error;
+        hosted = hostPlugin (pluginPath, sampleRate, block, error);
+        if (hosted == nullptr)
+            return fail (error);
+        // The host's setStateInformation wants its wrapper format, not our bytes.
+        const auto format = hosted->getPluginDescription().pluginFormatName;
+        juce::MemoryBlock wrapped;
+        if (format == "VST3")
+            wrapped = render::wrapStateForVst3Host (stateBlob);
+        else if (format == "AudioUnit")
+        {
+            juce::MemoryBlock current;
+            hosted->getStateInformation (current);
+            wrapped = render::wrapStateForAuHost (current, stateBlob);
+        }
+        if (wrapped.isEmpty())
+            return fail ("don't know how to pass state to a hosted " + format + " plugin");
+        hosted->setStateInformation (wrapped.getData(), (int) wrapped.getSize());
+        proc = hosted.get();
+    }
+
+    proc->enableAllBuses();
+    proc->setRateAndBufferSizeDetails (sampleRate, block);
+    proc->prepareToPlay (sampleRate, block);
+
+    FakePlayHead playHead;
+    proc->setPlayHead (&playHead);
+
+    if (verbose)
+    {
+        juce::MemoryBlock check;
+        proc->getStateInformation (check);
+        std::cout << "processor: " << proc->getName() << ", " << proc->getBusCount (false) << " output buses, "
+                  << proc->getTotalNumOutputChannels() << " output channels, accepts MIDI: "
+                  << (proc->acceptsMidi() ? "yes" : "no") << "\n"
+                  << "state: " << stateBlob.getSize() << " bytes; processor now reports " << check.getSize()
+                  << " bytes" << (hosted != nullptr ? " (in the host wrapper's format)" : "") << std::endl;
+    }
+
+    // ---- timeline
+    render::MidiTimeline timeline;
+    if (midiFile != juce::File())
+    {
+        juce::String error;
+        if (! timeline.loadFromFile (midiFile, error))
+            return fail (error);
+    }
+    else
+    {
+        timeline.setTempoMap ({ { 0.0, noMidiBpm } });
+    }
+
+    const double startSeconds = timeline.secondsAtBeat (startBeat);
+    if (seconds < 0.0)
+        seconds = juce::jmax (0.0, timeline.secondsAtBeat (timeline.getLastEventBeat()) - startSeconds) + tail;
+    const auto totalSamples = (int) std::ceil (seconds * sampleRate);
+
+    struct TimedEvent { int sample; juce::MidiMessage message; };
+    std::vector<TimedEvent> timed;
+    for (int note : holdNotes)
+        timed.push_back ({ 0, juce::MidiMessage::noteOn (1, note, (juce::uint8) 100) });
+    for (const auto& e : timeline.getEvents())
+    {
+        const auto s = (juce::int64) std::llround ((timeline.secondsAtBeat (e.beat) - startSeconds) * sampleRate);
+        if (s >= 0 && s < totalSamples)
+            timed.push_back ({ (int) s, e.message });
+    }
+    std::stable_sort (timed.begin(), timed.end(), [] (const auto& a, const auto& b) { return a.sample < b.sample; });
+
+    // ---- render
+    const int procChannels = proc->getTotalNumOutputChannels();
+    const int outChannels = juce::jmin (buses * 2, procChannels);
+    juce::AudioBuffer<float> output (outChannels, totalSamples);
+    output.clear();
+    juce::AudioBuffer<float> work (juce::jmax (1, procChannels), block);
+    juce::MidiBuffer midi;
+    size_t nextEvent = 0;
+
+    for (int pos = 0; pos < totalSamples; pos += block)
+    {
+        const int len = juce::jmin (block, totalSamples - pos);
+        juce::AudioBuffer<float> view (work.getArrayOfWritePointers(), work.getNumChannels(), len);
+        view.clear();
+
+        const double t = startSeconds + pos / sampleRate;
+        const double beat = timeline.beatAtSeconds (t);
+        juce::AudioPlayHead::PositionInfo info;
+        info.setIsPlaying (! stopped);
+        info.setPpqPosition (beat);
+        info.setTimeInSamples ((juce::int64) std::llround (t * sampleRate));
+        info.setTimeInSeconds (t);
+        info.setBpm (timeline.bpmAtBeat (beat));
+        info.setTimeSignature (juce::AudioPlayHead::TimeSignature { 4, 4 });
+        if (stopped)
+        {
+            // A stopped host keeps reporting where the playhead sits.
+            info.setPpqPosition (startBeat);
+            info.setTimeInSamples ((juce::int64) std::llround (startSeconds * sampleRate));
+        }
+        playHead.info = info;
+
+        midi.clear();
+        while (nextEvent < timed.size() && timed[nextEvent].sample < pos + len)
+        {
+            midi.addEvent (timed[nextEvent].message, timed[nextEvent].sample - pos);
+            ++nextEvent;
+        }
+
+        proc->processBlock (view, midi);
+
+        for (int ch = 0; ch < outChannels; ++ch)
+            output.copyFrom (ch, pos, view, ch, 0, len);
+    }
+
+    proc->releaseResources();
+    proc->setPlayHead (nullptr);
+
+    juce::String error;
+    if (! writeWav (outFile, output, sampleRate, bits, error))
+        return fail (error);
+
+    std::cout << "Wrote " << outFile.getFullPathName() << ": " << totalSamples << " samples, "
+              << outChannels << " channels";
+    for (int bus = 0; bus * 2 < outChannels; ++bus)
+    {
+        float peak = 0.0f;
+        for (int ch = bus * 2; ch < juce::jmin (outChannels, bus * 2 + 2); ++ch)
+            peak = juce::jmax (peak, output.getMagnitude (ch, 0, totalSamples));
+        std::cout << (bus == 0 ? " | peak" : "") << " bus" << (bus + 1) << "="
+                  << juce::String (juce::Decibels::gainToDecibels (peak, -120.0f), 1) << "dB";
+    }
+    std::cout << std::endl;
+
+    const auto status = builder.getStatus();
+    if (status.isNotEmpty())
+        std::cout << "state: " << status << std::endl;
+    return 0;
+}

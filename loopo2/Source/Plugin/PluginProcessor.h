@@ -1,0 +1,124 @@
+#pragma once
+
+#include "Engine/LoopEngine.h"
+#include "Plugin/PluginState.h"
+
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_audio_utils/juce_audio_utils.h>
+#include <mutex>
+
+namespace loopo2
+{
+
+// Loopo2's AudioProcessor.
+//
+// Threads:
+// - The audio thread only reads an immutable LoopTable snapshot and the
+//   global speed parameter.
+// - Everything else (GUI, host state calls, the loader thread) edits the
+//   slot model under `modelLock` and then publishes a fresh LoopTable.
+//   Publishing is lock-free for the audio thread; old tables are freed on
+//   the publishing thread, never on the audio thread.
+class Loopo2Processor : public juce::AudioProcessor,
+                        public juce::ChangeBroadcaster
+{
+public:
+    static constexpr const char* kGlobalSpeedParamId = "globalSpeed";
+    static constexpr const char* kPresetExtension = ".loopo2";
+    static constexpr int kDefaultFirstNote = 48;   // where a folder starts (same as v1)
+
+    Loopo2Processor();
+    ~Loopo2Processor() override;
+
+    //==========================================================================
+    // AudioProcessor
+    const juce::String getName() const override              { return "Loopo2"; }
+    bool acceptsMidi() const override                         { return true; }
+    bool producesMidi() const override                        { return false; }
+    bool isMidiEffect() const override                        { return false; }
+    double getTailLengthSeconds() const override              { return LoopEngine::kReleaseSeconds; }
+    int getNumPrograms() override                             { return 1; }
+    int getCurrentProgram() override                          { return 0; }
+    void setCurrentProgram (int) override                     {}
+    const juce::String getProgramName (int) override          { return getPresetName(); }
+    void changeProgramName (int, const juce::String& n) override { setPresetName (n); }
+
+    bool isBusesLayoutSupported (const BusesLayout&) const override;
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using AudioProcessor::processBlock;
+
+    bool hasEditor() const override                           { return true; }
+    juce::AudioProcessorEditor* createEditor() override;
+
+    void getStateInformation (juce::MemoryBlock& destData) override;
+    void setStateInformation (const void* data, int sizeInBytes) override;
+
+    //==========================================================================
+    // Loop slots. Safe from any non-audio thread.
+    LoopSlot getSlot (int note) const;
+    void setLoop (int note, LoopSamplePtr sample);
+    void clearLoop (int note);
+    void setLoopOutput (int note, int bus);
+    void setLoopSpeed (int note, int speedIndex);
+    void clearAllLoops();
+
+    // Decodes on a background thread, then assigns. Folder: files sorted by
+    // name (byte order, like `sort`), assigned to consecutive notes.
+    void loadFileAsync (int note, const juce::File& file);
+    void loadFilesAsync (int firstNote, const juce::Array<juce::File>& files);
+    void loadFolderAsync (int firstNote, const juce::File& folder);
+    bool isLoading() const;
+    void waitForLoads();   // blocks until queued loads finish (tests/CLI)
+
+    // Presets: same bytes as the plugin state.
+    bool savePreset (const juce::File& file);
+    bool loadPreset (const juce::File& file);
+    static juce::File getDefaultPresetFolder();
+    juce::String getPresetName() const;
+    void setPresetName (const juce::String& name);
+
+    // A one-line message for the GUI (last load result / error).
+    juce::String getStatus() const;
+
+    // Audio files in a folder, in the order a folder load assigns them.
+    static juce::Array<juce::File> getAudioFilesInFolder (const juce::File& folder);
+
+    juce::AudioProcessorValueTreeState& getParameters() noexcept  { return parameters; }
+    juce::MidiKeyboardState& getKeyboardState() noexcept          { return keyboardState; }
+    const LoopEngine& getEngine() const noexcept                  { return engine; }
+
+private:
+    static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+    static BusesProperties createBuses();
+
+    void publishTable();          // call with modelLock held
+    void collectGarbage();
+    void setStatus (const juce::String&);
+
+    juce::AudioProcessorValueTreeState parameters;
+    std::atomic<float>* globalSpeedParam = nullptr;
+
+    // Model (non-audio threads)
+    mutable std::mutex modelLock;
+    std::array<LoopSlot, kNumNotes> slots;
+    juce::String presetName;
+    juce::String status;
+
+    // Lock-free handoff to the audio thread.
+    std::atomic<LoopTable*> pendingTable { nullptr };
+    LoopTable* activeTable = nullptr;                       // audio thread only
+    static constexpr int kRetiredCapacity = 64;
+    juce::AbstractFifo retiredFifo { kRetiredCapacity };    // audio -> others
+    std::array<LoopTable*, kRetiredCapacity> retiredTables {};
+    std::mutex garbageLock;                                 // one consumer at a time
+
+    LoopEngine engine;
+    juce::MidiKeyboardState keyboardState;                  // notes played on the GUI keys
+    juce::ThreadPool loader { 1 };
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Loopo2Processor)
+};
+
+} // namespace loopo2
