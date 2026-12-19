@@ -21,4 +21,9 @@ juce::MemoryBlock wrapStateForVst3Host (const juce::MemoryBlock& pluginState);
 juce::MemoryBlock wrapStateForAuHost (const juce::MemoryBlock& currentHostState,
                                       const juce::MemoryBlock& pluginState);
 
+// An .aupreset file (what Logic and other AU hosts read from
+// ~/Library/Audio/Presets/<manufacturer>/<plugin>/): the hosted AU's ClassInfo
+// property list as XML, with "name" set. Empty if `hostState` isn't a plist.
+juce::MemoryBlock makeAuPreset (const juce::MemoryBlock& hostState, const juce::String& name);
+
 } // namespace loopo2::render

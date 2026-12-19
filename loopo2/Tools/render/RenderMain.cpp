@@ -6,6 +6,7 @@
 // scriptable, which a GUI host can't do reproducibly.
 
 #include "Plugin/PluginProcessor.h"
+#include "UI/PluginEditor.h"
 #include "render/Fixtures.h"
 #include "render/HostedState.h"
 #include "render/AuRegistration.h"
@@ -74,6 +75,11 @@ Comparing with Loopo v1 (SamplerPlugin):
                          --out is then optional
   --ui-size WxH          window size for --snapshot-ui (default 720x620)
   --ui-advanced          ... with the Advanced panel open
+  --preset-name NAME     preset name stored in the state
+  --save-aupreset FILE   write the hosted AU's state as an .aupreset (needs --plugin au);
+                         --out is optional with this
+  --aupreset FILE        start the hosted AU from an .aupreset (needs --plugin au)
+  --ui-select NOTE       ... with NOTE selected (repeat to add more, like cmd-click)
 )";
 
 int fail (const juce::String& message)
@@ -229,8 +235,11 @@ int main (int argc, char* argv[])
     int linearInterp = -1;   // -1: leave the state's setting
     juce::File v1Bank;
     juce::File snapshotFile;
+    juce::File saveAuPresetFile, auPresetFile;
+    juce::String presetName;
     int uiWidth = 720, uiHeight = 620;
     bool uiAdvanced = false;
+    juce::StringArray uiSelect;
 
     const auto cwd = juce::File::getCurrentWorkingDirectory();
     for (int i = 0; i < args.size(); ++i)
@@ -279,7 +288,11 @@ int main (int argc, char* argv[])
         else if (a == "--midi-one-block-early") midiOneBlockEarly = true;
         else if (a == "--v1-bank")      v1Bank = cwd.getChildFile (next());
         else if (a == "--snapshot-ui")  snapshotFile = cwd.getChildFile (next());
+        else if (a == "--save-aupreset") saveAuPresetFile = cwd.getChildFile (next());
+        else if (a == "--aupreset")     auPresetFile = cwd.getChildFile (next());
+        else if (a == "--preset-name")  presetName = next();
         else if (a == "--ui-advanced")  uiAdvanced = true;
+        else if (a == "--ui-select")    uiSelect.add (next());
         else if (a == "--ui-size")
         {
             const auto size = next();
@@ -335,7 +348,7 @@ int main (int argc, char* argv[])
             return fail ("unknown option " + a + " (try --help)");
     }
 
-    if (outFile == juce::File() && snapshotFile == juce::File())
+    if (outFile == juce::File() && snapshotFile == juce::File() && saveAuPresetFile == juce::File())
         return fail ("--out is required");
     if (! (sampleRate >= 8000.0 && sampleRate <= 384000.0)) return fail ("bad --sr");
     if (block < 1 || block > 65536) return fail ("bad --block");
@@ -383,6 +396,9 @@ int main (int argc, char* argv[])
         p->setValueNotifyingHost (p->convertTo0to1 ((float) globalSpeedIndex));
     }
 
+    if (presetName.isNotEmpty())
+        builder.setPresetName (presetName);
+
     juce::MemoryBlock stateBlob;
     builder.getStateInformation (stateBlob);
 
@@ -405,6 +421,14 @@ int main (int argc, char* argv[])
     {
         std::unique_ptr<juce::AudioProcessorEditor> editor (builder.createEditor());
         editor->setSize (uiWidth, uiHeight);
+        if (auto* loopoEditor = dynamic_cast<Loopo2Editor*> (editor.get()))
+            for (int i = 0; i < uiSelect.size(); ++i)
+            {
+                const int n = parseNote (uiSelect[i]);
+                if (n < 0) return fail ("bad --ui-select " + uiSelect[i]);
+                loopoEditor->clickRowForTesting (n, i == 0 ? juce::ModifierKeys()
+                                                           : juce::ModifierKeys (juce::ModifierKeys::commandModifier));
+            }
         if (uiAdvanced)
             for (auto* child : editor->getChildren())
                 if (auto* button = dynamic_cast<juce::TextButton*> (child); button != nullptr && button->getButtonText() == "Advanced")
@@ -444,11 +468,36 @@ int main (int argc, char* argv[])
             hosted->getStateInformation (current);
             wrapped = render::wrapStateForAuHost (current, stateBlob);
         }
+        if (auPresetFile != juce::File())
+        {
+            if (format != "AudioUnit")
+                return fail ("--aupreset needs --plugin au");
+            wrapped.reset();
+            if (! auPresetFile.loadFileAsData (wrapped))   // an .aupreset is exactly the AU host format
+                return fail ("can't read " + auPresetFile.getFullPathName());
+        }
         if (wrapped.isEmpty())
             return fail ("don't know how to pass state to a hosted " + format + " plugin");
         hosted->setStateInformation (wrapped.getData(), (int) wrapped.getSize());
         proc = hosted.get();
+
+        if (saveAuPresetFile != juce::File())
+        {
+            if (format != "AudioUnit")
+                return fail ("--save-aupreset needs --plugin au");
+            juce::MemoryBlock current;
+            hosted->getStateInformation (current);   // the AU's own SaveState
+            const auto name = presetName.isNotEmpty() ? presetName : saveAuPresetFile.getFileNameWithoutExtension();
+            const auto preset = render::makeAuPreset (current, name);
+            if (preset.isEmpty() || ! saveAuPresetFile.replaceWithData (preset.getData(), preset.getSize()))
+                return fail ("can't write " + saveAuPresetFile.getFullPathName());
+            std::cout << "Wrote " << saveAuPresetFile.getFullPathName() << std::endl;
+            if (outFile == juce::File())
+                return 0;
+        }
     }
+    else if (saveAuPresetFile != juce::File() || auPresetFile != juce::File())
+        return fail ("--save-aupreset / --aupreset need --plugin au");
 
     proc->enableAllBuses();
     proc->setRateAndBufferSizeDetails (sampleRate, block);

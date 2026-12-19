@@ -1,11 +1,14 @@
 #pragma once
 
 #include "Engine/LoopEngine.h"
+#include "Engine/SlotEdits.h"
 #include "Plugin/PluginState.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <functional>
 #include <mutex>
+#include <optional>
 
 namespace loopo2
 {
@@ -19,6 +22,10 @@ namespace loopo2
 //   slot model under `modelLock` and then publishes a fresh LoopTable.
 //   Publishing is lock-free for the audio thread; old tables are freed on
 //   the publishing thread, never on the audio thread.
+// - Every slot edit is one step in the plugin's own undo history (a
+//   juce::UndoManager guarded by `undoLock`, so the loader thread can add
+//   steps too). Steps keep the decoded audio, so redo never needs the file.
+//   Logic's own undo doesn't see these edits.
 class Loopo2Processor : public juce::AudioProcessor,
                         public juce::ChangeBroadcaster
 {
@@ -63,23 +70,46 @@ public:
     void setStateInformation (const void* data, int sizeInBytes) override;
 
     //==========================================================================
-    // Loop slots. Safe from any non-audio thread.
+    // Loop slots. Safe from any non-audio thread. Each call that changes
+    // something is one undo step.
     LoopSlot getSlot (int note) const;
+    SlotArray getSlots() const;
     void setLoop (int note, LoopSamplePtr sample);
     void clearLoop (int note);
     void setLoopOutput (int note, int bus);
     void setLoopSpeed (int note, int speedIndex);
     void clearAllLoops();
+    void clearNotes (const NoteSet&);
+    void setOutputForNotes (const NoteSet&, int bus);        // only notes with a loop
+    void setSpeedForNotes (const NoteSet&, int speedIndex);  // only notes with a loop
+    void moveNotes (const NoteSet&, int delta, MoveMode);
+    void pasteNotesFrom (const SlotArray& source, const NoteSet&, int delta);   // from another instance
+
+    // Any edit of the slots as one undo step called `name`. Returns false
+    // (and records nothing) if the edit changed nothing.
+    bool editSlots (const juce::String& name, const std::function<void (SlotArray&)>& edit);
+
+    // The plugin's undo history. Call from the message thread.
+    bool undo();
+    bool redo();
+    bool canUndo() const;
+    bool canRedo() const;
+    juce::String getUndoDescription() const;
+    juce::String getRedoDescription() const;
+    void clearUndoHistory();
 
     // Decodes on a background thread, then assigns. Folder: files sorted by
     // name (byte order, like `sort`), assigned to consecutive notes.
     void loadFileAsync (int note, const juce::File& file);
-    void loadFilesAsync (int firstNote, const juce::Array<juce::File>& files);
+    // One undo step per call, added when the files have been decoded.
+    void loadFilesAsync (int firstNote, const juce::Array<juce::File>& files,
+                         const juce::String& undoName = {});
     void loadFolderAsync (int firstNote, const juce::File& folder);
     bool isLoading() const;
     void waitForLoads();   // blocks until queued loads finish (tests/CLI)
 
-    // Presets: same bytes as the plugin state.
+    // Presets: same bytes as the plugin state. Loading a preset is an undo
+    // step (its loops); the host restoring state clears the history.
     bool savePreset (const juce::File& file);
     bool loadPreset (const juce::File& file);
     static juce::File getDefaultPresetFolder();
@@ -111,6 +141,20 @@ private:
     static BusesProperties createBuses();
 
     void publishTable();          // call with modelLock held
+    void replaceSlots (const SlotArray&);
+    class SlotsAction;
+
+    struct DecodedState
+    {
+        SlotArray slots {};
+        juce::ValueTree params;
+        juce::String presetName;
+        juce::StringArray problems;
+        int numLoops = 0;
+    };
+    std::optional<DecodedState> decodeState (const void* data, size_t size, juce::String& error) const;
+    void applyDecodedParams (const DecodedState&);
+    void reportDecoded (const DecodedState&);
     void collectGarbage();
     void setStatus (const juce::String&);
 
@@ -137,6 +181,17 @@ private:
     LoopEngine engine;
     juce::MidiKeyboardState keyboardState;                  // notes played on the GUI keys
     juce::ThreadPool loader { 1 };
+
+    mutable std::recursive_mutex undoLock;
+public:
+    // Undo memory budget: 1 unit per step + 1 per MB of audio only that step
+    // holds. Past the budget the oldest steps go (but at least kMinUndoSteps
+    // stay).
+    static constexpr int kUndoBudgetUnits = 512;
+    static constexpr int kMinUndoSteps = 10;
+    int getNumUndoStepsForTesting() const;
+private:
+    juce::UndoManager undoManager { kUndoBudgetUnits, kMinUndoSteps };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Loopo2Processor)
 };

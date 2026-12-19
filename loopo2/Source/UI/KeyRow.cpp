@@ -12,8 +12,8 @@ bool KeyRow::isBlackKey (int n) noexcept
     }
 }
 
-KeyRow::KeyRow (Loopo2Processor& p, int n)
-    : processor (p), note (n)
+KeyRow::KeyRow (Loopo2Processor& p, RowHost& h, int n)
+    : processor (p), host (h), note (n)
 {
     nameLabel.setInterceptsMouseClicks (false, false);   // the row handles drags
     nameLabel.setMinimumHorizontalScale (0.6f);
@@ -32,14 +32,16 @@ KeyRow::KeyRow (Loopo2Processor& p, int n)
     outputBox.setTooltip ("Output for this loop. Main is this track's own channel strip. "
                           "3-4 and up go to their own aux channel in Logic (Multi Output version; "
                           "add auxes with the + at the bottom of the channel strip). In Logic, an "
-                          "output with no aux plays on the main channel strip.");
-    outputBox.onChange = [this] { processor.setLoopOutput (note, outputBox.getSelectedId() - 1); };
+                          "output with no aux plays on the main channel strip. On a selected row, "
+                          "sets every selected loop.");
+    outputBox.onChange = [this] { host.rowOutputChanged (note, outputBox.getSelectedId() - 1); };
     addAndMakeVisible (outputBox);
 
     for (int i = 0; i < kNumSpeeds; ++i)
         speedBox.addItem (kSpeedNames[i], i + 1);
-    speedBox.setTooltip ("Speed for this loop (multiplied by the global speed)");
-    speedBox.onChange = [this] { processor.setLoopSpeed (note, speedBox.getSelectedId() - 1); };
+    speedBox.setTooltip ("Speed for this loop (multiplied by the global speed). "
+                         "On a selected row, sets every selected loop.");
+    speedBox.onChange = [this] { host.rowSpeedChanged (note, speedBox.getSelectedId() - 1); };
     addAndMakeVisible (speedBox);
 
     refreshFromModel();
@@ -88,6 +90,12 @@ void KeyRow::paint (juce::Graphics& g)
     g.setColour (black ? juce::Colour (0xff23262b) : juce::Colour (0xff2c3036));
     g.fillRect (bounds);
 
+    if (host.isNoteSelected (note))
+    {
+        g.setColour (juce::Colour (0xff3d6fb4).withAlpha (0.55f));
+        g.fillRect (bounds);
+    }
+
     if (dropHighlight)
     {
         g.setColour (juce::Colours::orange.withAlpha (0.35f));
@@ -116,6 +124,12 @@ void KeyRow::paint (juce::Graphics& g)
     g.setColour (black && ! sounding ? juce::Colours::lightgrey : juce::Colours::black);
     if (black)
         g.setColour (juce::Colours::darkgrey);
+    if (host.isNoteSelected (note))
+    {
+        g.setColour (juce::Colour (0xff3d6fb4));
+        g.drawRect (key, 2);
+        g.setColour (black ? juce::Colours::darkgrey : juce::Colours::black);
+    }
     g.setFont (juce::FontOptions (11.0f));
     g.drawText (juce::MidiMessage::getMidiNoteName (note, true, true, 3),
                 key.reduced (4, 0), juce::Justification::centredRight);
@@ -156,47 +170,45 @@ void KeyRow::mouseDown (const juce::MouseEvent& e)
         keyHeld = true;
         processor.getKeyboardState().noteOn (1, note, 0.8f);
     }
+    host.rowMouseDown (note, e.mods);
 }
 
-void KeyRow::mouseUp (const juce::MouseEvent&)
+void KeyRow::mouseUp (const juce::MouseEvent& e)
 {
     if (keyHeld)
     {
         keyHeld = false;
         processor.getKeyboardState().noteOff (1, note, 0.0f);
     }
+    if (! dragStarted)
+        host.rowClicked (note, e.mods);
 }
 
 void KeyRow::mouseDrag (const juce::MouseEvent& e)
 {
-    // Dragging from the name area drags the loop out as a file.
-    if (keyHeld || dragStarted || ! hasLoop || e.mouseDownPosition.x < kKeyWidth)
+    // Dragging from the name area moves loops; the key just plays.
+    if (keyHeld || dragStarted || e.mouseDownPosition.x < kKeyWidth)
         return;
     if (e.getDistanceFromDragStart() < 6)
         return;
 
     dragStarted = true;
-    const auto file = fileForDragOut();
-    if (file.existsAsFile())
-        juce::DragAndDropContainer::performExternalDragDropOfFiles ({ file.getFullPathName() }, false, this);
+    host.rowDragStarted (*this);
 }
 
-juce::File KeyRow::fileForDragOut() const
+bool KeyRow::isInterestedInDragSource (const SourceDetails& details)
 {
-    const auto slot = processor.getSlot (note);
-    if (slot.sample == nullptr)
-        return {};
+    return host.canAcceptNoteDrag (details);
+}
 
-    const juce::File original (slot.sample->originalPath);
-    if (slot.sample->originalPath.isNotEmpty() && original.existsAsFile())
-        return original;
+void KeyRow::itemDragEnter (const SourceDetails& details)   { host.noteDragHover (note, details); }
+void KeyRow::itemDragMove (const SourceDetails& details)    { host.noteDragHover (note, details); }
+void KeyRow::itemDragExit (const SourceDetails&)            { host.noteDragExit(); }
 
-    // Original is gone (e.g. the state came from another machine): export the
-    // embedded audio.
-    auto name = juce::File::createLegalFileName (slot.sample->name.isNotEmpty() ? slot.sample->name : "loop");
-    auto dest = juce::File::getSpecialLocation (juce::File::tempDirectory)
-                    .getChildFile ("Loopo2 drag").getChildFile (name + ".flac");
-    return writeLoopAsFlac (*slot.sample, dest) ? dest : juce::File();
+void KeyRow::itemDropped (const SourceDetails& details)
+{
+    host.noteDragExit();
+    host.notesDropped (note, details);
 }
 
 bool KeyRow::isInterestedInFileDrag (const juce::StringArray& files)

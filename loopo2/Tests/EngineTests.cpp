@@ -182,6 +182,36 @@ public:
             expectWithinAbsoluteError ((double) out.getSample (0, 0), frac ((4800 * kBeatsPerSample) / 4.0), 1e-4);
         }
 
+        beginTest ("stopping in the middle of a note keeps looping from where it was (like v1)");
+        {
+            // Playing at beat 10.3, then the host stops. Logic may report the
+            // playhead jumping back to where playback started; we ignore
+            // positions while stopped and carry on seamlessly.
+            EngineRig rig (kSr);
+            rig.table.slots[48].sample = rampLoop();
+            rig.render (4800, EngineRig::playingAt (10.3, kBpm), EngineRig::noteOn (48));
+            TransportInfo stopped;
+            stopped.isPlaying = false;
+            stopped.ppqPosition = 0.0;
+            stopped.bpm = kBpm;
+            auto out = rig.render (48000, stopped);   // a full second stopped
+            const double startBeat = 10.3 + 4800 * kBeatsPerSample;
+            for (int i : { 0, 1, 24000, 47999 })
+                expectWithinAbsoluteError ((double) out.getSample (0, i),
+                                           frac ((startBeat + i * kBeatsPerSample) / 4.0), 1e-4,
+                                           "sample " + juce::String (i));
+
+            // Moving the playhead while stopped doesn't move the loop either.
+            stopped.ppqPosition = 3.0;
+            auto later = rig.render (100, stopped);
+            expectWithinAbsoluteError ((double) later.getSample (0, 0),
+                                       frac ((startBeat + 48000 * kBeatsPerSample) / 4.0), 1e-4);
+
+            // Starting again snaps back to the host's position.
+            auto playing = rig.render (100, EngineRig::playingAt (5.0, kBpm));
+            expectWithinAbsoluteError ((double) playing.getSample (0, 0), frac (5.0 / 4.0), 1e-4);
+        }
+
         beginTest ("bad host values don't break playback");
         {
             EngineRig rig (kSr);

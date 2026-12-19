@@ -62,8 +62,9 @@ bool Loopo2Processor::isBusesLayoutSupported (const BusesLayout& layouts) const
     if (layouts.outputBuses.isEmpty())
         return false;
 
-    const auto main = layouts.outputBuses.getReference (0);
-    if (main != juce::AudioChannelSet::stereo() && main != juce::AudioChannelSet::mono())
+    // Main is always stereo. (Accepting mono too made Logic offer Mono and
+    // "Multi Output (NxMono)" variants, which Loopo2 has no use for.)
+    if (layouts.outputBuses.getReference (0) != juce::AudioChannelSet::stereo())
         return false;
 
     for (int i = 1; i < layouts.outputBuses.size(); ++i)
@@ -198,16 +199,115 @@ LoopSlot Loopo2Processor::getSlot (int note) const
     return juce::isPositiveAndBelow (note, kNumNotes) ? slots[(size_t) note] : LoopSlot {};
 }
 
+SlotArray Loopo2Processor::getSlots() const
+{
+    std::lock_guard<std::mutex> lock (modelLock);
+    return slots;
+}
+
+void Loopo2Processor::replaceSlots (const SlotArray& newSlots)
+{
+    {
+        std::lock_guard<std::mutex> lock (modelLock);
+        slots = newSlots;
+        publishTable();
+    }
+    sendChangeMessage();
+}
+
+// One undo step: the whole slot array before and after. Slots are cheap to
+// copy (the audio is shared), and whole snapshots make every edit, however
+// complicated, trivially reversible.
+//
+// Memory: a step keeps alive any audio that only it refers to (e.g. a bank
+// that was replaced). Its size in undo units is 1 + that audio in MB, and
+// the UndoManager drops the oldest steps once the total passes its budget,
+// which frees that audio.
+class Loopo2Processor::SlotsAction : public juce::UndoableAction
+{
+public:
+    SlotsAction (Loopo2Processor& p, SlotArray b, SlotArray a)
+        : processor (p), before (std::move (b)), after (std::move (a)),
+          units (1 + (int) (uniqueAudioBytes (before, after) / (1024 * 1024))) {}
+
+    bool perform() override        { processor.replaceSlots (after); return true; }
+    bool undo() override           { processor.replaceSlots (before); return true; }
+    int getSizeInUnits() override  { return units; }
+
+    // Audio in one array and not the other: what this step holds on to that
+    // the current state may not.
+    static size_t uniqueAudioBytes (const SlotArray& x, const SlotArray& y)
+    {
+        auto bytesOf = [] (const LoopSample& s)
+        {
+            return (size_t) s.audio.getNumChannels() * (size_t) s.audio.getNumSamples() * sizeof (float)
+                   + (size_t) s.flacData.getSize();
+        };
+        auto contains = [] (const SlotArray& arr, const LoopSample* s)
+        {
+            for (const auto& slot : arr)
+                if (slot.sample.get() == s)
+                    return true;
+            return false;
+        };
+
+        size_t total = 0;
+        std::vector<const LoopSample*> counted;
+        for (const auto* arr : { &x, &y })
+        {
+            const auto& other = (arr == &x) ? y : x;
+            for (const auto& slot : *arr)
+            {
+                const auto* s = slot.sample.get();
+                if (s == nullptr || contains (other, s) || std::find (counted.begin(), counted.end(), s) != counted.end())
+                    continue;
+                counted.push_back (s);
+                total += bytesOf (*s);
+            }
+        }
+        return total;
+    }
+
+private:
+    Loopo2Processor& processor;
+    SlotArray before, after;
+    const int units;
+};
+
+bool Loopo2Processor::editSlots (const juce::String& name, const std::function<void (SlotArray&)>& edit)
+{
+    std::lock_guard<std::recursive_mutex> lock (undoLock);
+    const auto before = getSlots();
+    auto after = before;
+    edit (after);
+    if (sameSlots (before, after))
+        return false;
+
+    undoManager.beginNewTransaction (name);
+    undoManager.perform (new SlotsAction (*this, before, after));
+    return true;
+}
+
+namespace
+{
+    juce::String noteName (int note)   { return juce::MidiMessage::getMidiNoteName (note, true, true, 3); }
+
+    juce::String describeNotes (const NoteSet& notes)
+    {
+        if (notes.count() == 1)
+            for (int n = 0; n < kNumNotes; ++n)
+                if (notes.test ((size_t) n))
+                    return noteName (n);
+        return juce::String ((int) notes.count()) + " notes";
+    }
+}
+
 void Loopo2Processor::setLoop (int note, LoopSamplePtr sample)
 {
     if (! juce::isPositiveAndBelow (note, kNumNotes))
         return;
-    {
-        std::lock_guard<std::mutex> lock (modelLock);
-        slots[(size_t) note].sample = std::move (sample);
-        publishTable();
-    }
-    sendChangeMessage();
+    const auto name = (sample != nullptr ? "Set loop on " : "Clear ") + noteName (note);
+    editSlots (name, [&] (SlotArray& s) { s[(size_t) note].sample = std::move (sample); });
 }
 
 void Loopo2Processor::clearLoop (int note)
@@ -217,35 +317,119 @@ void Loopo2Processor::clearLoop (int note)
 
 void Loopo2Processor::clearAllLoops()
 {
+    editSlots ("Clear all", [] (SlotArray& s) { for (auto& slot : s) slot = {}; });
+}
+
+void Loopo2Processor::clearNotes (const NoteSet& notes)
+{
+    editSlots ("Clear " + describeNotes (notes), [&] (SlotArray& s)
     {
-        std::lock_guard<std::mutex> lock (modelLock);
-        for (auto& s : slots)
-            s = {};
-        publishTable();
-    }
-    sendChangeMessage();
+        for (int n = 0; n < kNumNotes; ++n)
+            if (notes.test ((size_t) n))
+                s[(size_t) n].sample = nullptr;
+    });
 }
 
 void Loopo2Processor::setLoopOutput (int note, int bus)
 {
     if (! juce::isPositiveAndBelow (note, kNumNotes))
         return;
-    {
-        std::lock_guard<std::mutex> lock (modelLock);
-        slots[(size_t) note].outputBus = juce::jlimit (0, kNumOutputBuses - 1, bus);
-        publishTable();
-    }
-    sendChangeMessage();
+    bus = juce::jlimit (0, kNumOutputBuses - 1, bus);
+    editSlots ("Output " + outputBusName (bus) + " for " + noteName (note),
+               [&] (SlotArray& s) { s[(size_t) note].outputBus = bus; });
 }
 
 void Loopo2Processor::setLoopSpeed (int note, int speedIndex)
 {
     if (! juce::isPositiveAndBelow (note, kNumNotes))
         return;
+    speedIndex = juce::jlimit (0, kNumSpeeds - 1, speedIndex);
+    editSlots (juce::String ("Speed ") + kSpeedNames[speedIndex] + " for " + noteName (note),
+               [&] (SlotArray& s) { s[(size_t) note].speedIndex = speedIndex; });
+}
+
+void Loopo2Processor::setOutputForNotes (const NoteSet& notes, int bus)
+{
+    bus = juce::jlimit (0, kNumOutputBuses - 1, bus);
+    editSlots ("Output " + outputBusName (bus) + " for " + describeNotes (notes), [&] (SlotArray& s)
     {
-        std::lock_guard<std::mutex> lock (modelLock);
-        slots[(size_t) note].speedIndex = juce::jlimit (0, kNumSpeeds - 1, speedIndex);
-        publishTable();
+        for (int n = 0; n < kNumNotes; ++n)
+            if (notes.test ((size_t) n) && s[(size_t) n].sample != nullptr)
+                s[(size_t) n].outputBus = bus;
+    });
+}
+
+void Loopo2Processor::setSpeedForNotes (const NoteSet& notes, int speedIndex)
+{
+    speedIndex = juce::jlimit (0, kNumSpeeds - 1, speedIndex);
+    editSlots (juce::String ("Speed ") + kSpeedNames[speedIndex] + " for " + describeNotes (notes), [&] (SlotArray& s)
+    {
+        for (int n = 0; n < kNumNotes; ++n)
+            if (notes.test ((size_t) n) && s[(size_t) n].sample != nullptr)
+                s[(size_t) n].speedIndex = speedIndex;
+    });
+}
+
+void Loopo2Processor::moveNotes (const NoteSet& notes, int delta, MoveMode mode)
+{
+    const auto verb = mode == MoveMode::copy ? "Copy " : mode == MoveMode::permute
+                          ? (notes.count() == 1 ? "Swap " : "Shift ") : "Move ";
+    editSlots (verb + describeNotes (notes), [&] (SlotArray& s) { s = applyMove (s, notes, delta, mode); });
+}
+
+void Loopo2Processor::pasteNotesFrom (const SlotArray& source, const NoteSet& notes, int delta)
+{
+    editSlots ("Copy " + describeNotes (notes) + " from another Loopo2",
+               [&] (SlotArray& s) { s = pasteSlots (s, source, notes, delta); });
+}
+
+bool Loopo2Processor::undo()
+{
+    std::lock_guard<std::recursive_mutex> lock (undoLock);
+    return undoManager.undo();
+}
+
+bool Loopo2Processor::redo()
+{
+    std::lock_guard<std::recursive_mutex> lock (undoLock);
+    return undoManager.redo();
+}
+
+bool Loopo2Processor::canUndo() const
+{
+    std::lock_guard<std::recursive_mutex> lock (undoLock);
+    return undoManager.canUndo();
+}
+
+bool Loopo2Processor::canRedo() const
+{
+    std::lock_guard<std::recursive_mutex> lock (undoLock);
+    return undoManager.canRedo();
+}
+
+juce::String Loopo2Processor::getUndoDescription() const
+{
+    std::lock_guard<std::recursive_mutex> lock (undoLock);
+    return undoManager.getUndoDescription();
+}
+
+juce::String Loopo2Processor::getRedoDescription() const
+{
+    std::lock_guard<std::recursive_mutex> lock (undoLock);
+    return undoManager.getRedoDescription();
+}
+
+int Loopo2Processor::getNumUndoStepsForTesting() const
+{
+    std::lock_guard<std::recursive_mutex> lock (undoLock);
+    return undoManager.getUndoDescriptions().size();
+}
+
+void Loopo2Processor::clearUndoHistory()
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock (undoLock);
+        undoManager.clearUndoHistory();
     }
     sendChangeMessage();
 }
@@ -275,33 +459,61 @@ void Loopo2Processor::loadFileAsync (int note, const juce::File& file)
     loadFilesAsync (note, { file });
 }
 
-void Loopo2Processor::loadFilesAsync (int firstNote, const juce::Array<juce::File>& files)
+void Loopo2Processor::loadFilesAsync (int firstNote, const juce::Array<juce::File>& files,
+                                      const juce::String& undoName)
 {
-    int note = firstNote;
-    for (const auto& file : files)
-    {
-        if (! juce::isPositiveAndBelow (note, kNumNotes))
-        {
-            setStatus ("Ran out of notes; skipped " + file.getFileName() + " and later files");
-            break;
-        }
+    if (files.isEmpty())
+        return;
 
-        loader.addJob ([this, note, file]
+    const auto name = undoName.isNotEmpty() ? undoName
+                    : files.size() == 1     ? "Load " + files[0].getFileName() + " on " + noteName (firstNote)
+                                            : "Load " + juce::String (files.size()) + " files";
+
+    // One job for the whole batch, so it becomes one undo step.
+    loader.addJob ([this, firstNote, files, name]
+    {
+        std::vector<std::pair<int, LoopSamplePtr>> loaded;
+        juce::StringArray errors;
+        juce::String skipped;
+
+        int note = firstNote;
+        for (const auto& file : files)
         {
+            if (! juce::isPositiveAndBelow (note, kNumNotes))
+            {
+                skipped = "ran out of notes at " + file.getFileName();
+                break;
+            }
+            if (files.size() > 1)
+                setStatus ("Loading " + juce::String (note - firstNote + 1) + "/" + juce::String (files.size())
+                           + ": " + file.getFileName());
             auto result = loadLoopFromFile (file);
             if (result.sample != nullptr)
-            {
-                setLoop (note, result.sample);
-                setStatus ("Loaded " + file.getFileName() + " on "
-                           + juce::MidiMessage::getMidiNoteName (note, true, true, 3));
-            }
+                loaded.emplace_back (note, result.sample);
             else
-            {
-                setStatus (result.error);
-            }
+                errors.add (result.error);
+            ++note;
+        }
+
+        editSlots (name, [&] (SlotArray& s)
+        {
+            for (auto& [n, sample] : loaded)
+                s[(size_t) n].sample = sample;
         });
-        ++note;
-    }
+
+        juce::String message;
+        if (loaded.size() == 1 && files.size() == 1)
+            message = "Loaded " + files[0].getFileName() + " on " + noteName (firstNote);
+        else
+            message = "Loaded " + juce::String ((int) loaded.size()) + " of " + juce::String (files.size()) + " files";
+        if (skipped.isNotEmpty())
+            message << "; " << skipped;
+        if (! errors.isEmpty())
+            message << (loaded.empty() && files.size() == 1 ? juce::String() : juce::String ("; ")) << errors.joinIntoString ("; ");
+        if (loaded.empty() && files.size() == 1 && ! errors.isEmpty())
+            message = errors[0];
+        setStatus (message);
+    });
 }
 
 void Loopo2Processor::loadFolderAsync (int firstNote, const juce::File& folder)
@@ -312,7 +524,7 @@ void Loopo2Processor::loadFolderAsync (int firstNote, const juce::File& folder)
         setStatus ("No audio files in " + folder.getFileName());
         return;
     }
-    loadFilesAsync (firstNote, files);
+    loadFilesAsync (firstNote, files, "Load folder " + folder.getFileName());
 }
 
 bool Loopo2Processor::isLoading() const
@@ -352,50 +564,74 @@ void Loopo2Processor::getStateInformation (juce::MemoryBlock& destData)
     destData = state::serialize (snap);
 }
 
-void Loopo2Processor::setStateInformation (const void* data, int sizeInBytes)
+std::optional<Loopo2Processor::DecodedState> Loopo2Processor::decodeState (const void* data, size_t size,
+                                                                          juce::String& error) const
 {
-    const auto parsed = state::deserialize (data, (size_t) juce::jmax (0, sizeInBytes));
+    const auto parsed = state::deserialize (data, size);
     if (! parsed.snapshot.has_value())
     {
-        setStatus ("Couldn't load state: " + parsed.error);
-        return;
+        error = parsed.error;
+        return std::nullopt;
     }
 
     const auto& snap = *parsed.snapshot;
+    DecodedState decoded;
+    decoded.params = snap.params;
+    decoded.presetName = snap.presetName;
+    decoded.problems = parsed.warnings;
+    decoded.numLoops = (int) snap.loops.size();
 
-    // Decode outside the lock; this is the slow part.
-    std::array<LoopSlot, kNumNotes> newSlots {};
-    juce::StringArray problems (parsed.warnings);
     for (const auto& e : snap.loops)
     {
         auto result = loadLoopFromFlac (e.flac, e.name, e.path);
         if (result.sample == nullptr)
         {
-            problems.add (result.error);
+            decoded.problems.add (result.error);
             continue;
         }
-        auto& slot = newSlots[(size_t) e.note];
+        auto& slot = decoded.slots[(size_t) e.note];
         slot.sample = result.sample;
         slot.outputBus = juce::jlimit (0, kNumOutputBuses - 1, e.output);
         slot.speedIndex = juce::jlimit (0, kNumSpeeds - 1, e.speedIndex);
     }
+    return decoded;
+}
 
-    if (snap.params.isValid() && snap.params.hasType (parameters.state.getType()))
-        parameters.replaceState (snap.params);
+void Loopo2Processor::applyDecodedParams (const DecodedState& decoded)
+{
+    if (decoded.params.isValid() && decoded.params.hasType (parameters.state.getType()))
+        parameters.replaceState (decoded.params);
+}
 
+void Loopo2Processor::reportDecoded (const DecodedState& decoded)
+{
+    if (! decoded.problems.isEmpty())
+        setStatus (juce::String (decoded.problems.size()) + " problem(s) loading state: "
+                   + decoded.problems.joinIntoString ("; "));
+    else
+        setStatus ("Loaded " + juce::String (decoded.numLoops) + " loops");
+}
+
+void Loopo2Processor::setStateInformation (const void* data, int sizeInBytes)
+{
+    juce::String error;
+    const auto decoded = decodeState (data, (size_t) juce::jmax (0, sizeInBytes), error);
+    if (! decoded.has_value())
     {
-        std::lock_guard<std::mutex> lock (modelLock);
-        slots = newSlots;
-        presetName = snap.presetName;
-        publishTable();
+        setStatus ("Couldn't load state: " + error);
+        return;
     }
 
-    if (! problems.isEmpty())
-        setStatus (juce::String (problems.size()) + " problem(s) loading state: " + problems.joinIntoString ("; "));
-    else
-        setStatus ("Loaded " + juce::String ((int) snap.loops.size()) + " loops");
-
-    sendChangeMessage();
+    // The host is restoring a whole state (project load, Logic's settings
+    // menu): it starts a fresh undo history.
+    applyDecodedParams (*decoded);
+    {
+        std::lock_guard<std::mutex> lock (modelLock);
+        presetName = decoded->presetName;
+    }
+    replaceSlots (decoded->slots);
+    clearUndoHistory();
+    reportDecoded (*decoded);
 }
 
 //==============================================================================
@@ -427,14 +663,21 @@ bool Loopo2Processor::loadPreset (const juce::File& file)
         setStatus ("Couldn't read " + file.getFullPathName());
         return false;
     }
-    if (! state::deserialize (data.getData(), data.getSize()).snapshot.has_value())
+    juce::String error;
+    const auto decoded = decodeState (data.getData(), data.getSize(), error);
+    if (! decoded.has_value())
     {
         setStatus (file.getFileName() + " is not a Loopo2 preset");
         return false;
     }
-    setStateInformation (data.getData(), (int) data.getSize());
-    if (getPresetName().isEmpty())
-        setPresetName (file.getFileNameWithoutExtension());
+
+    // The loops are an undo step; the settings (speed, interpolation) and
+    // the name just change.
+    applyDecodedParams (*decoded);
+    editSlots ("Load preset " + file.getFileNameWithoutExtension(),
+               [&] (SlotArray& s) { s = decoded->slots; });
+    setPresetName (decoded->presetName.isNotEmpty() ? decoded->presetName : file.getFileNameWithoutExtension());
+    reportDecoded (*decoded);
     return true;
 }
 

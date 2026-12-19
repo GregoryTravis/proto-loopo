@@ -211,6 +211,10 @@ public:
             monoAux.outputBuses.getReference (3) = Set::mono();
             expect (! p.checkBusesLayoutSupported (monoAux));
 
+            auto monoMain = mainOnly;   // main is stereo only (no Mono variants in Logic)
+            monoMain.outputBuses.getReference (0) = Set::mono();
+            expect (! p.checkBusesLayoutSupported (monoMain));
+
             auto withInput = mainOnly;
             withInput.inputBuses.add (Set::stereo());
             expect (! p.isBusesLayoutSupported (withInput));

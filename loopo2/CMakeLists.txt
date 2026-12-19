@@ -152,6 +152,7 @@ loopo2_console_app(loopo2-tests
     Tests/EngineTests.cpp
     Tests/StateTests.cpp
     Tests/ProcessorTests.cpp
+    Tests/EditTests.cpp
     Tools/render/MidiTimeline.cpp
     Tests/TimelineTests.cpp)
 

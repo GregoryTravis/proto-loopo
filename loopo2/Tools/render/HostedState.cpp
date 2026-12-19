@@ -61,4 +61,39 @@ juce::MemoryBlock wrapStateForAuHost (const juce::MemoryBlock& currentHostState,
    #endif
 }
 
+juce::MemoryBlock makeAuPreset (const juce::MemoryBlock& hostState, const juce::String& name)
+{
+   #if JUCE_MAC
+    juce::MemoryBlock out;
+    CFDataRef data = CFDataCreate (kCFAllocatorDefault, static_cast<const UInt8*> (hostState.getData()),
+                                   (CFIndex) hostState.getSize());
+    CFPropertyListRef plist = CFPropertyListCreateWithData (kCFAllocatorDefault, data, kCFPropertyListImmutable,
+                                                            nullptr, nullptr);
+    CFRelease (data);
+    if (plist == nullptr || CFGetTypeID (plist) != CFDictionaryGetTypeID())
+    {
+        if (plist != nullptr)
+            CFRelease (plist);
+        return out;
+    }
+
+    CFMutableDictionaryRef dict = CFDictionaryCreateMutableCopy (kCFAllocatorDefault, 0, (CFDictionaryRef) plist);
+    CFRelease (plist);
+    CFStringRef cfName = CFStringCreateWithCString (kCFAllocatorDefault, name.toRawUTF8(), kCFStringEncodingUTF8);
+    CFDictionarySetValue (dict, CFSTR ("name"), cfName);
+    CFRelease (cfName);
+
+    if (CFDataRef encoded = CFPropertyListCreateData (kCFAllocatorDefault, dict, kCFPropertyListXMLFormat_v1_0, 0, nullptr))
+    {
+        out.append (CFDataGetBytePtr (encoded), (size_t) CFDataGetLength (encoded));
+        CFRelease (encoded);
+    }
+    CFRelease (dict);
+    return out;
+   #else
+    juce::ignoreUnused (hostState, name);
+    return {};
+   #endif
+}
+
 } // namespace loopo2::render

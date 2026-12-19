@@ -3,6 +3,26 @@
 namespace loopo2
 {
 
+namespace
+{
+    // A file for dragging a loop out of Loopo2: the original if it still
+    // exists, otherwise a FLAC copy of the embedded audio in a temp folder.
+    juce::File fileForLoop (const LoopSlot& slot)
+    {
+        if (slot.sample == nullptr)
+            return {};
+
+        const juce::File original (slot.sample->originalPath);
+        if (slot.sample->originalPath.isNotEmpty() && original.existsAsFile())
+            return original;
+
+        auto name = juce::File::createLegalFileName (slot.sample->name.isNotEmpty() ? slot.sample->name : "loop");
+        auto dest = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                        .getChildFile ("Loopo2 drag").getChildFile (name + ".flac");
+        return writeLoopAsFlac (*slot.sample, dest) ? dest : juce::File();
+    }
+}
+
 Loopo2Editor::Loopo2Editor (Loopo2Processor& p)
     : AudioProcessorEditor (p), loopo (p)
 {
@@ -46,7 +66,7 @@ Loopo2Editor::Loopo2Editor (Loopo2Processor& p)
     rows.resize (kNumNotes);
     for (int note = kNumNotes - 1; note >= 0; --note)
     {
-        rows[(size_t) note] = std::make_unique<KeyRow> (loopo, note);
+        rows[(size_t) note] = std::make_unique<KeyRow> (loopo, static_cast<RowHost&> (*this), note);
         rowsHolder.addAndMakeVisible (*rows[(size_t) note]);
     }
     viewport.setViewedComponent (&rowsHolder, false);
@@ -55,6 +75,13 @@ Loopo2Editor::Loopo2Editor (Loopo2Processor& p)
 
     statusLabel.setColour (juce::Label::textColourId, juce::Colours::lightgrey);
     addAndMakeVisible (statusLabel);
+
+    undoButton.onClick = [this] { loopo.undo(); };
+    redoButton.onClick = [this] { loopo.redo(); };
+    addAndMakeVisible (undoButton);
+    addAndMakeVisible (redoButton);
+
+    setWantsKeyboardFocus (true);
 
     setResizable (true, true);
     setResizeLimits (560, 300, 1600, 2000);
@@ -96,7 +123,10 @@ void Loopo2Editor::resized()
         outputsReadout.setBounds (r.removeFromTop (22));
     }
 
-    statusLabel.setBounds (r.removeFromBottom (22));
+    auto bottom = r.removeFromBottom (24);
+    redoButton.setBounds (bottom.removeFromRight (56).reduced (2));
+    undoButton.setBounds (bottom.removeFromRight (56).reduced (2));
+    statusLabel.setBounds (bottom);
     r.removeFromTop (4);
     viewport.setBounds (r);
 
@@ -142,7 +172,204 @@ void Loopo2Editor::refreshAll()
     if (presetName.getText() != name && ! presetName.hasKeyboardFocus (true))
         presetName.setText (name, juce::dontSendNotification);
 
-    statusLabel.setText (loopo.isLoading() ? "Loading..." : loopo.getStatus(), juce::dontSendNotification);
+    statusLabel.setText (loopo.isLoading() && loopo.getStatus().isEmpty() ? "Loading..." : loopo.getStatus(),
+                         juce::dontSendNotification);
+
+    undoButton.setEnabled (loopo.canUndo());
+    redoButton.setEnabled (loopo.canRedo());
+    undoButton.setTooltip (loopo.canUndo() ? "Undo " + loopo.getUndoDescription() + " (cmd-Z)" : juce::String());
+    redoButton.setTooltip (loopo.canRedo() ? "Redo " + loopo.getRedoDescription() + " (shift-cmd-Z)" : juce::String());
+}
+
+void Loopo2Editor::repaintRows()
+{
+    for (auto& row : rows)
+        row->repaint();
+}
+
+//==============================================================================
+// Selection and drags
+
+NoteSet Loopo2Editor::editTargets (int note) const
+{
+    if (selection.contains (note))
+        return selection.notes;
+    NoteSet one;
+    if (juce::isPositiveAndBelow (note, kNumNotes))
+        one.set ((size_t) note);
+    return one;
+}
+
+void Loopo2Editor::rowMouseDown (int note, const juce::ModifierKeys& mods)
+{
+    grabKeyboardFocus();
+    // A plain press on an unselected row selects it right away, so a drag
+    // that starts now drags it. Everything else happens on mouse up.
+    if (! mods.isCommandDown() && ! mods.isShiftDown() && ! selection.contains (note))
+    {
+        selection.selectOnly (note);
+        repaintRows();
+    }
+}
+
+void Loopo2Editor::rowClicked (int note, const juce::ModifierKeys& mods)
+{
+    if (mods.isCommandDown())     selection.toggle (note);
+    else if (mods.isShiftDown())  selection.extendTo (note);
+    else                          selection.selectOnly (note);
+    repaintRows();
+}
+
+void Loopo2Editor::prepareDrag (int fromNote)
+{
+    if (! selection.contains (fromNote))
+        selection.selectOnly (fromNote);
+    draggedNotes = selection.notes;
+    dragFromNote = fromNote;
+    repaintRows();
+}
+
+void Loopo2Editor::rowDragStarted (KeyRow& row)
+{
+    prepareDrag (row.getNote());
+
+    const auto slots = loopo.getSlots();
+    bool anyLoop = false;
+    for (int n = 0; n < kNumNotes; ++n)
+        anyLoop = anyLoop || (draggedNotes.test ((size_t) n) && slots[(size_t) n].sample != nullptr);
+    if (! anyLoop)
+        return;
+
+    // Inside JUCE windows (this one, other Loopo2 windows in the same host)
+    // this is a JUCE drag; leaving them, it turns into a file drag
+    // (shouldDropFilesWhenDraggedExternally).
+    startDragging (KeyRow::kDragDescription, &row, juce::ScaledImage(), true);
+}
+
+Loopo2Editor* Loopo2Editor::editorForDrag (const juce::DragAndDropTarget::SourceDetails& details)
+{
+    if (details.description.toString() != KeyRow::kDragDescription || details.sourceComponent == nullptr)
+        return nullptr;
+    return details.sourceComponent->findParentComponentOfClass<Loopo2Editor>();
+}
+
+bool Loopo2Editor::canAcceptNoteDrag (const juce::DragAndDropTarget::SourceDetails& details) const
+{
+    return editorForDrag (details) != nullptr;
+}
+
+void Loopo2Editor::noteDragHover (int note, const juce::DragAndDropTarget::SourceDetails& details)
+{
+    auto* source = editorForDrag (details);
+    if (source == nullptr)
+        return;
+    const int delta = clampDelta (source->draggedNotes, note - source->dragFromNote);
+    const auto targets = shiftNotes (source->draggedNotes, delta);
+    for (int n = 0; n < kNumNotes; ++n)
+        rows[(size_t) n]->setDropHighlight (targets.test ((size_t) n));
+}
+
+void Loopo2Editor::noteDragExit()
+{
+    for (auto& row : rows)
+        row->setDropHighlight (false);
+}
+
+void Loopo2Editor::notesDropped (int note, const juce::DragAndDropTarget::SourceDetails& details)
+{
+    auto* source = editorForDrag (details);
+    if (source == nullptr)
+        return;
+    const auto mods = juce::ModifierKeys::getCurrentModifiersRealtime();
+    const auto mode = mods.isCommandDown() ? MoveMode::permute
+                    : mods.isAltDown()     ? MoveMode::copy
+                                           : MoveMode::move;
+    dropFrom (*source, note, mode);
+}
+
+void Loopo2Editor::dropFrom (Loopo2Editor& source, int targetNote, MoveMode mode)
+{
+    const auto notes = source.draggedNotes;
+    const int delta = clampDelta (notes, targetNote - source.dragFromNote);
+
+    if (&source == this)
+        loopo.moveNotes (notes, delta, mode);
+    else
+        loopo.pasteNotesFrom (source.loopo.getSlots(), notes, delta);   // another instance: always a copy
+
+    selection.notes = shiftNotes (notes, delta);
+    selection.anchor = juce::jlimit (0, kNumNotes - 1, targetNote);
+    repaintRows();
+    grabKeyboardFocus();
+}
+
+juce::StringArray Loopo2Editor::filesForDrag() const
+{
+    juce::StringArray files;
+    const auto slots = loopo.getSlots();
+    for (int n = 0; n < kNumNotes; ++n)
+        if (draggedNotes.test ((size_t) n))
+        {
+            const auto f = fileForLoop (slots[(size_t) n]);
+            if (f.existsAsFile())
+                files.add (f.getFullPathName());
+        }
+    return files;
+}
+
+bool Loopo2Editor::shouldDropFilesWhenDraggedExternally (const juce::DragAndDropTarget::SourceDetails& details,
+                                                         juce::StringArray& files, bool& canMoveFiles)
+{
+    if (details.description.toString() != KeyRow::kDragDescription)
+        return false;
+    files = filesForDrag();
+    canMoveFiles = false;
+    return ! files.isEmpty();
+}
+
+void Loopo2Editor::rowOutputChanged (int note, int bus)
+{
+    const auto targets = editTargets (note);
+    if (targets.count() > 1) loopo.setOutputForNotes (targets, bus);
+    else                     loopo.setLoopOutput (note, bus);
+}
+
+void Loopo2Editor::rowSpeedChanged (int note, int speedIndex)
+{
+    const auto targets = editTargets (note);
+    if (targets.count() > 1) loopo.setSpeedForNotes (targets, speedIndex);
+    else                     loopo.setLoopSpeed (note, speedIndex);
+}
+
+bool Loopo2Editor::keyPressed (const juce::KeyPress& key)
+{
+    const auto mods = key.getModifiers();
+    const int code = key.getKeyCode();
+
+    if (mods.isCommandDown() && (code == 'z' || code == 'Z'))
+    {
+        if (mods.isShiftDown()) loopo.redo();
+        else                    loopo.undo();
+        return true;
+    }
+    if (mods.isCommandDown() && (code == 'a' || code == 'A'))
+    {
+        selection.notes.set();
+        repaintRows();
+        return true;
+    }
+    if (code == juce::KeyPress::escapeKey)
+    {
+        selection.clear();
+        repaintRows();
+        return true;
+    }
+    if ((code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) && selection.notes.any())
+    {
+        loopo.clearNotes (selection.notes);
+        return true;
+    }
+    return false;
 }
 
 void Loopo2Editor::timerCallback()

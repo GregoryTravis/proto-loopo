@@ -7,29 +7,52 @@
 namespace loopo2
 {
 
+class KeyRow;
+
+// What a row needs from the editor: selection, drags between rows, and
+// edits that may apply to the whole selection.
+class RowHost
+{
+public:
+    virtual ~RowHost() = default;
+    virtual bool isNoteSelected (int note) const = 0;
+    virtual void rowMouseDown (int note, const juce::ModifierKeys&) = 0;
+    virtual void rowClicked (int note, const juce::ModifierKeys&) = 0;   // mouse up, no drag
+    virtual void rowDragStarted (KeyRow&) = 0;
+    virtual bool canAcceptNoteDrag (const juce::DragAndDropTarget::SourceDetails&) const = 0;
+    virtual void noteDragHover (int note, const juce::DragAndDropTarget::SourceDetails&) = 0;
+    virtual void noteDragExit() = 0;
+    virtual void notesDropped (int note, const juce::DragAndDropTarget::SourceDetails&) = 0;
+    virtual void rowOutputChanged (int note, int bus) = 0;
+    virtual void rowSpeedChanged (int note, int speedIndex) = 0;
+};
+
 // One row of the editor: a piano key for `note`, the loop's name, and its
 // controls.
 //
 //  [key][ name ............ ][Replace…][x][Main v][1x v]
 //
-// - Click the key to audition the note.
+// - Click the key to audition the note. Clicking the key or the name also
+//   selects (click / shift-click / cmd-click, see the editor).
 // - Drop audio files (from Finder or another Loopo2 instance) onto a row to
 //   load them; several files fill consecutive notes; a folder loads as a bank.
-// - Drag the name out to drop the loop somewhere else (another Loopo2
-//   instance, Finder, Logic). If the original file is gone, a FLAC copy of the
-//   embedded audio is written to a temp folder and dragged instead.
+// - Drag the name to move the selected loops (the editor decides what a drop
+//   means). Dragged outside Loopo2, they become files.
 class KeyRow : public juce::Component,
-               public juce::FileDragAndDropTarget
+               public juce::FileDragAndDropTarget,
+               public juce::DragAndDropTarget
 {
 public:
     static constexpr int kKeyWidth = 70;
+    static constexpr const char* kDragDescription = "loopo2-notes";
 
-    KeyRow (Loopo2Processor& processor, int note);
+    KeyRow (Loopo2Processor& processor, RowHost& host, int note);
 
     int getNote() const noexcept { return note; }
 
     void refreshFromModel();          // re-read name/output/speed
     void setSounding (bool);          // highlight while the note plays
+    void setDropHighlight (bool);     // a drag would land here
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -42,14 +65,19 @@ public:
     void fileDragExit (const juce::StringArray&) override              { setDropHighlight (false); }
     void filesDropped (const juce::StringArray& files, int, int) override;
 
+    bool isInterestedInDragSource (const SourceDetails&) override;
+    void itemDragEnter (const SourceDetails&) override;
+    void itemDragMove (const SourceDetails&) override;
+    void itemDragExit (const SourceDetails&) override;
+    void itemDropped (const SourceDetails&) override;
+
     static bool isBlackKey (int note) noexcept;
 
 private:
     void chooseFile();
-    void setDropHighlight (bool);
-    juce::File fileForDragOut() const;
 
     Loopo2Processor& processor;
+    RowHost& host;
     const int note;
     bool sounding = false;
     bool dropHighlight = false;
