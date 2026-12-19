@@ -96,6 +96,16 @@ public:
     juce::MidiKeyboardState& getKeyboardState() noexcept          { return keyboardState; }
     const LoopEngine& getEngine() const noexcept                  { return engine; }
 
+    // What the host actually gives us, as seen by the audio thread (for the
+    // Advanced panel's readout). Bit n of the mask = output bus n was enabled
+    // with at least one channel in the last block. Both are 0 until the first
+    // block.
+    juce::uint32 getActiveOutputMask() const noexcept  { return activeOutputMask.load (std::memory_order_relaxed); }
+    int getLastBlockChannels() const noexcept          { return lastBlockChannels.load (std::memory_order_relaxed); }
+
+    // e.g. "Main, 3-4, 5-6" or "all 16 (Main, 3-4 ... 31-32)".
+    static juce::String describeOutputs (juce::uint32 mask);
+
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     static BusesProperties createBuses();
@@ -107,6 +117,8 @@ private:
     juce::AudioProcessorValueTreeState parameters;
     std::atomic<float>* globalSpeedParam = nullptr;
     std::atomic<float>* linearInterpolationParam = nullptr;
+    std::atomic<juce::uint32> activeOutputMask { 0 };
+    std::atomic<int> lastBlockChannels { 0 };
 
     // Model (non-audio threads)
     mutable std::mutex modelLock;

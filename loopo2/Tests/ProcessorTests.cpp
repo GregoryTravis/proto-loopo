@@ -234,6 +234,41 @@ public:
             p.processBlock (buffer, midi);
             expect (buffer.getMagnitude (0, 0, 512) == 0.0f, "main silent");
             expect (buffer.getMagnitude (30, 0, 512) > 0.4f && buffer.getMagnitude (31, 0, 512) > 0.4f, "bus 16 has it");
+            expectEquals ((int) p.getActiveOutputMask(), 0xFFFF, "readout: all 16 outputs");
+            expectEquals (p.getLastBlockChannels(), 32);
+        }
+
+        beginTest ("output names and the outputs readout");
+        {
+            expectEquals (outputBusName (0), juce::String ("Main"));
+            expectEquals (outputBusName (1), juce::String ("3-4"));
+            expectEquals (outputBusName (15), juce::String ("31-32"));
+            expectEquals (parseOutputBus ("Main"), 0);
+            expectEquals (parseOutputBus ("3-4"), 1);
+            expectEquals (parseOutputBus ("31-32"), 15);
+            expectEquals (parseOutputBus ("1"), 0);
+            expectEquals (parseOutputBus ("16"), 15);
+            for (auto bad : { "", "0", "17", "4-5", "33-34", "x" })
+                expectEquals (parseOutputBus (bad), -1, juce::String ("rejects '") + bad + "'");
+
+            expectEquals (Loopo2Processor::describeOutputs (0), juce::String ("none"));
+            expectEquals (Loopo2Processor::describeOutputs (0b101), juce::String ("Main, 5-6"));
+            expect (Loopo2Processor::describeOutputs (0xFFFF).startsWith ("all 16"));
+
+            // Main only (Logic's Stereo version, if it disables the rest):
+            // the readout says so, and a loop routed to 3-4 plays on Main.
+            Loopo2Processor p;
+            expectEquals (p.getLastBlockChannels(), 0, "nothing processed yet");
+            p.prepareToPlay (44100.0, 512);
+            p.setLoop (40, makeLoop (0.5f));
+            p.setLoopOutput (40, 1);
+            juce::AudioBuffer<float> buffer (p.getTotalNumOutputChannels(), 512);
+            juce::MidiBuffer midi;
+            midi.addEvent (juce::MidiMessage::noteOn (1, 40, (juce::uint8) 100), 0);
+            p.processBlock (buffer, midi);
+            expectEquals ((int) p.getActiveOutputMask(), 1, "readout: Main only");
+            expectEquals (p.getLastBlockChannels(), 2);
+            expect (buffer.getMagnitude (0, 100, 400) > 0.4f, "routed to an unavailable output: falls back to Main");
         }
 
         beginTest ("folder order is byte-wise by name, audio files only");

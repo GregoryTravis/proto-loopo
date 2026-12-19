@@ -10,7 +10,7 @@ namespace loopo2
 // One row of the editor: a piano key for `note`, the loop's name, and its
 // controls.
 //
-//  [key][ name ............ ][Replace…][x][Out 1 v][1x v]
+//  [key][ name ............ ][Replace…][x][Main v][1x v]
 //
 // - Click the key to audition the note.
 // - Drop audio files (from Finder or another Loopo2 instance) onto a row to

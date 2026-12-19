@@ -75,6 +75,20 @@ bool Loopo2Processor::isBusesLayoutSupported (const BusesLayout& layouts) const
     return true;
 }
 
+juce::String Loopo2Processor::describeOutputs (juce::uint32 mask)
+{
+    juce::StringArray names;
+    for (int bus = 0; bus < kNumOutputBuses; ++bus)
+        if ((mask >> bus) & 1u)
+            names.add (outputBusName (bus));
+
+    if (names.isEmpty())
+        return "none";
+    if (names.size() == kNumOutputBuses)
+        return "all 16 (Main, 3-4 ... 31-32)";
+    return names.joinIntoString (", ");
+}
+
 void Loopo2Processor::prepareToPlay (double sampleRate, int)
 {
     engine.prepare (sampleRate);
@@ -125,6 +139,7 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     }
 
     LoopEngine::Outputs outputs;
+    juce::uint32 mask = 0;
     for (int bus = 0; bus < juce::jmin (kNumOutputBuses, getBusCount (false)); ++bus)
     {
         const auto* b = getBus (false, bus);
@@ -132,10 +147,15 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
             continue;
         auto busBuffer = getBusBuffer (buffer, false, bus);
         if (busBuffer.getNumChannels() >= 1)
+        {
             outputs.left[(size_t) bus] = busBuffer.getWritePointer (0);
+            mask |= 1u << bus;
+        }
         if (busBuffer.getNumChannels() >= 2)
             outputs.right[(size_t) bus] = busBuffer.getWritePointer (1);
     }
+    activeOutputMask.store (mask, std::memory_order_relaxed);
+    lastBlockChannels.store (buffer.getNumChannels(), std::memory_order_relaxed);
 
     const double globalSpeed = speedForIndex ((int) std::lround (globalSpeedParam->load()));
     engine.setLinearInterpolation (linearInterpolationParam->load() >= 0.5f);

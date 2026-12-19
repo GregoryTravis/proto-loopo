@@ -54,6 +54,8 @@ private:
     juce::TextButton advancedButton { "Advanced" };
     juce::ToggleButton linearInterpolation { "Linear interpolation (like v1; default is cubic)" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> linearInterpolationAttachment;
+    juce::Label outputsReadout;   // which outputs the host gives us (diagnostic)
+    void updateOutputsReadout();
 
     juce::Viewport viewport;
     juce::Component rowsHolder;

@@ -39,7 +39,7 @@ Plugin state:
   --loop NOTE=FILE       put an audio file on a note (repeatable). NOTE: 48 or C2
                          (Logic naming, middle C = C3)
   --loop-dir DIR[@NOTE]  load a folder as a bank, sorted by name, from NOTE (default C2/48)
-  --route NOTE=BUS       output bus 1..16 for a note's loop
+  --route NOTE=OUT       a note's output: Main, 3-4 ... 31-32, or 1..16 (1 = Main)
   --speed NOTE=X         per-loop speed: 1/4x 1/2x 1x 2x 4x
   --global-speed X       global speed: 1/4x 1/2x 1x 2x 4x
   --save-state FILE      write the resulting state (a .loopo2 preset)
@@ -73,6 +73,7 @@ Comparing with Loopo v1 (SamplerPlugin):
   --snapshot-ui FILE     draw the plugin window (with this state) to a PNG;
                          --out is then optional
   --ui-size WxH          window size for --snapshot-ui (default 720x620)
+  --ui-advanced          ... with the Advanced panel open
 )";
 
 int fail (const juce::String& message)
@@ -229,6 +230,7 @@ int main (int argc, char* argv[])
     juce::File v1Bank;
     juce::File snapshotFile;
     int uiWidth = 720, uiHeight = 620;
+    bool uiAdvanced = false;
 
     const auto cwd = juce::File::getCurrentWorkingDirectory();
     for (int i = 0; i < args.size(); ++i)
@@ -277,6 +279,7 @@ int main (int argc, char* argv[])
         else if (a == "--midi-one-block-early") midiOneBlockEarly = true;
         else if (a == "--v1-bank")      v1Bank = cwd.getChildFile (next());
         else if (a == "--snapshot-ui")  snapshotFile = cwd.getChildFile (next());
+        else if (a == "--ui-advanced")  uiAdvanced = true;
         else if (a == "--ui-size")
         {
             const auto size = next();
@@ -311,10 +314,10 @@ int main (int argc, char* argv[])
         }
         else if (a == "--route")
         {
-            if (! splitAssignment (next(), left, right)) return fail ("--route wants NOTE=BUS");
-            const int n = parseNote (left), bus = right.getIntValue();
-            if (n < 0 || bus < 1 || bus > kNumOutputBuses) return fail ("bad --route " + left + "=" + right);
-            routes.emplace_back (n, bus - 1);
+            if (! splitAssignment (next(), left, right)) return fail ("--route wants NOTE=OUT");
+            const int n = parseNote (left), bus = parseOutputBus (right);
+            if (n < 0 || bus < 0) return fail ("bad --route " + left + "=" + right);
+            routes.emplace_back (n, bus);
         }
         else if (a == "--speed")
         {
@@ -402,6 +405,13 @@ int main (int argc, char* argv[])
     {
         std::unique_ptr<juce::AudioProcessorEditor> editor (builder.createEditor());
         editor->setSize (uiWidth, uiHeight);
+        if (uiAdvanced)
+            for (auto* child : editor->getChildren())
+                if (auto* button = dynamic_cast<juce::TextButton*> (child); button != nullptr && button->getButtonText() == "Advanced")
+                {
+                    button->setToggleState (true, juce::dontSendNotification);
+                    if (button->onClick) button->onClick();
+                }
         const auto image = editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
         snapshotFile.deleteFile();
         juce::FileOutputStream png (snapshotFile);

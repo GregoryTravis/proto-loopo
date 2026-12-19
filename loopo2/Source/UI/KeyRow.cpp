@@ -28,8 +28,11 @@ KeyRow::KeyRow (Loopo2Processor& p, int n)
     addAndMakeVisible (clearButton);
 
     for (int bus = 1; bus <= kNumOutputBuses; ++bus)
-        outputBox.addItem ("Out " + juce::String (bus), bus);
-    outputBox.setTooltip ("Output bus for this loop (enable Logic's Multi Output to use 2-16)");
+        outputBox.addItem (outputBusName (bus - 1), bus);
+    outputBox.setTooltip ("Output for this loop. Main is this track's own channel strip. "
+                          "3-4 and up need Loopo2's Multi Output version in Logic and an aux "
+                          "channel for that output (the + at the bottom of the channel strip); "
+                          "without one, the loop is silent.");
     outputBox.onChange = [this] { processor.setLoopOutput (note, outputBox.getSelectedId() - 1); };
     addAndMakeVisible (outputBox);
 

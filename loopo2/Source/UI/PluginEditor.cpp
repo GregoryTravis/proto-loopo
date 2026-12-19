@@ -37,6 +37,10 @@ Loopo2Editor::Loopo2Editor (Loopo2Processor& p)
     linearInterpolationAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (
         loopo.getParameters(), Loopo2Processor::kLinearInterpolationParamId, linearInterpolation);
     addChildComponent (linearInterpolation);
+    outputsReadout.setColour (juce::Label::textColourId, juce::Colours::lightgrey);
+    outputsReadout.setTooltip ("What Logic actually gives the plugin, as seen while audio runs. "
+                               "Logic doesn't tell plugins which aux channels exist.");
+    addChildComponent (outputsReadout);
 
     // High notes at the top, like a piano roll.
     rows.resize (kNumNotes);
@@ -88,8 +92,8 @@ void Loopo2Editor::resized()
 
     if (advancedButton.getToggleState())
     {
-        auto panel = r.removeFromTop (26);
-        linearInterpolation.setBounds (panel.removeFromLeft (360));
+        linearInterpolation.setBounds (r.removeFromTop (26).removeFromLeft (360));
+        outputsReadout.setBounds (r.removeFromTop (22));
     }
 
     statusLabel.setBounds (r.removeFromBottom (22));
@@ -114,6 +118,8 @@ void Loopo2Editor::resized()
 void Loopo2Editor::updateAdvancedVisibility()
 {
     linearInterpolation.setVisible (advancedButton.getToggleState());
+    outputsReadout.setVisible (advancedButton.getToggleState());
+    updateOutputsReadout();
     resized();
 }
 
@@ -143,6 +149,19 @@ void Loopo2Editor::timerCallback()
 {
     for (int note = 0; note < kNumNotes; ++note)
         rows[(size_t) note]->setSounding (loopo.getEngine().isNoteSounding (note));
+    if (outputsReadout.isVisible())
+        updateOutputsReadout();
+}
+
+void Loopo2Editor::updateOutputsReadout()
+{
+    const int channels = loopo.getLastBlockChannels();
+    const auto text = channels == 0
+        ? juce::String ("Outputs from the host: no audio processed yet")
+        : "Outputs from the host: " + Loopo2Processor::describeOutputs (loopo.getActiveOutputMask())
+              + " (" + juce::String (channels) + " channels per block)";
+    if (outputsReadout.getText() != text)
+        outputsReadout.setText (text, juce::dontSendNotification);
 }
 
 void Loopo2Editor::loadPresetClicked()

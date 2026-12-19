@@ -69,6 +69,15 @@ fi
 
 if [ "$IDENTITY" = release ]; then NAME=Loopo2; CODE=Lop2; else NAME=Loopo2Dev; CODE=Lp2D; fi
 
+
+# Never install while Logic is running: it keeps the old plugin loaded until
+# it restarts, and replacing a loaded binary can crash it. Quitting Logic is
+# up to the user; this script never stops it.
+if [ "$INSTALL" = ON ] && pgrep -qf '/Logic Pro[^/]*\.app/Contents/MacOS/'; then
+  echo "Logic is running: quit it first, then run the install again. (Nothing was installed.)" >&2
+  exit 1
+fi
+
 cmake -S . -B "$DIR" -G Ninja -DCMAKE_BUILD_TYPE="$CONFIG" -DLOOPO2_IDENTITY="$IDENTITY" \
       -DLOOPO2_INSTALL="$INSTALL" -DCMAKE_OSX_ARCHITECTURES="$ARCHS"
 cmake --build "$DIR"
