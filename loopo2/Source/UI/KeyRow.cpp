@@ -30,9 +30,9 @@ KeyRow::KeyRow (Loopo2Processor& p, int n)
     for (int bus = 1; bus <= kNumOutputBuses; ++bus)
         outputBox.addItem (outputBusName (bus - 1), bus);
     outputBox.setTooltip ("Output for this loop. Main is this track's own channel strip. "
-                          "3-4 and up need Loopo2's Multi Output version in Logic and an aux "
-                          "channel for that output (the + at the bottom of the channel strip); "
-                          "without one, the loop is silent.");
+                          "3-4 and up go to their own aux channel in Logic (Multi Output version; "
+                          "add auxes with the + at the bottom of the channel strip). In Logic, an "
+                          "output with no aux plays on the main channel strip.");
     outputBox.onChange = [this] { processor.setLoopOutput (note, outputBox.getSelectedId() - 1); };
     addAndMakeVisible (outputBox);
 
