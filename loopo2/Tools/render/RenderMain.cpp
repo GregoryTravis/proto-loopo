@@ -8,6 +8,7 @@
 #include "Plugin/PluginProcessor.h"
 #include "render/Fixtures.h"
 #include "render/HostedState.h"
+#include "render/AuRegistration.h"
 #include "render/MidiTimeline.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -25,7 +26,9 @@ const char* const kUsage = R"(usage:
 What to play:
   --midi FILE            MIDI file (notes + tempo map). Without it: no notes, 120 bpm.
   --hold NOTE            note-on at the very start of the render (repeatable)
-  --start-beat B         beat where the render starts; negative = count-in (default 0)
+  --start-beat B         beat where the render starts (default -4: one 4/4 bar
+                         before bar 1, so host time starts negative like a
+                         Logic count-in). Notes before it are not played.
   --seconds S            render length (default: last MIDI event + tail)
   --tail S               extra time after the last event (default 1)
   --stopped              transport stopped (plugin free-runs) instead of playing
@@ -47,8 +50,11 @@ Rendering:
   --sr RATE              sample rate (default 44100)
   --block N              block size (default 512)
   --bits N               16, 24 or 32 (float) (default 32)
-  --plugin PATH          host a built plugin (.vst3, or an installed .component)
-                         instead of the built-in processor
+  --plugin au|vst3|PATH  render through a real plugin binary instead of the
+                         built-in processor. "au" / "vst3" = this build's
+                         Loopo2.component / Loopo2.vst3. An AU bundle is
+                         registered in this process only ("fake install"),
+                         so it needn't be installed.
   --verbose              print what the processor reports (buses, state size)
   --snapshot-ui FILE     draw the plugin window (with this state) to a PNG;
                          --out is then optional
@@ -116,6 +122,16 @@ struct FakePlayHead : public juce::AudioPlayHead
 
 std::unique_ptr<juce::AudioPluginInstance> hostPlugin (const juce::String& path, double sr, int block, juce::String& error)
 {
+    if (path.endsWithIgnoreCase (".component"))
+    {
+        bool alsoInstalled = false;
+        if (! render::registerAudioUnitInProcess (juce::File (path), error, alsoInstalled))
+            return nullptr;
+        if (alsoInstalled)
+            std::cerr << "loopo2-render: warning: an AU with the same codes is installed; "
+                         "the installed copy may be used instead of " << path << std::endl;
+    }
+
     juce::AudioPluginFormatManager formats;
     formats.addDefaultFormats();
 
@@ -126,7 +142,7 @@ std::unique_ptr<juce::AudioPluginInstance> hostPlugin (const juce::String& path,
 
     if (types.isEmpty())
     {
-        error = "No plugin found in " + path + " (AUs must be installed to be hosted; a .vst3 works from anywhere)";
+        error = "No plugin found in " + path;
         return nullptr;
     }
 
@@ -190,7 +206,7 @@ int main (int argc, char* argv[])
     std::vector<std::pair<int, juce::File>> loopDirs;
     std::vector<std::pair<int, int>> routes, speeds;
     int globalSpeedIndex = -1;
-    double startBeat = 0.0, seconds = -1.0, tail = 1.0, sampleRate = 44100.0, noMidiBpm = 120.0;
+    double startBeat = -4.0, seconds = -1.0, tail = 1.0, sampleRate = 44100.0, noMidiBpm = 120.0;
     int block = 512, buses = 1, bits = 32;
     bool stopped = false;
     bool verbose = false;
@@ -214,7 +230,13 @@ int main (int argc, char* argv[])
         else if (a == "--state")        stateFile = cwd.getChildFile (next());
         else if (a == "--save-state")   saveStateFile = cwd.getChildFile (next());
         else if (a == "--out")          outFile = cwd.getChildFile (next());
-        else if (a == "--plugin")       pluginPath = cwd.getChildFile (next()).getFullPathName();
+        else if (a == "--plugin")
+        {
+            const auto p = next();
+            if (p == "au")         pluginPath = LOOPO2_BUILT_AU;
+            else if (p == "vst3")  pluginPath = LOOPO2_BUILT_VST3;
+            else                   pluginPath = cwd.getChildFile (p).getFullPathName();
+        }
         else if (a == "--start-beat")   startBeat = next().getDoubleValue();
         else if (a == "--seconds")      seconds = next().getDoubleValue();
         else if (a == "--tail")         tail = next().getDoubleValue();
@@ -432,9 +454,23 @@ int main (int argc, char* argv[])
     juce::MidiBuffer midi;
     size_t nextEvent = 0;
 
-    for (int pos = 0; pos < totalSamples; pos += block)
+    // Blocks are split where the tempo changes, so each block has one tempo
+    // and the result doesn't depend on where the block grid falls. (Hosts
+    // report one tempo per block; this is the sample-accurate case.)
+    std::vector<int> tempoChangeSamples;
+    for (auto secs : timeline.getTempoChangeSeconds())
     {
-        const int len = juce::jmin (block, totalSamples - pos);
+        const auto s = (juce::int64) std::llround ((secs - startSeconds) * sampleRate);
+        if (s > 0 && s < totalSamples)
+            tempoChangeSamples.push_back ((int) s);
+    }
+
+    for (int pos = 0, len = 0; pos < totalSamples; pos += len)
+    {
+        len = juce::jmin (block, totalSamples - pos);
+        for (int change : tempoChangeSamples)
+            if (change > pos && change < pos + len)
+                len = change - pos;
         juce::AudioBuffer<float> view (work.getArrayOfWritePointers(), work.getNumChannels(), len);
         view.clear();
 

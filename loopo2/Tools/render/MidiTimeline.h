@@ -31,6 +31,8 @@ public:
     double bpmAtBeat (double beat) const;
     double getLastEventBeat() const;
     const std::vector<Event>& getEvents() const noexcept { return events; }
+    // Times (seconds) where the tempo changes, after the first segment.
+    std::vector<double> getTempoChangeSeconds() const;
 
 private:
     struct TempoSegment

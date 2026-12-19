@@ -1,10 +1,15 @@
 // loopo2-compare: compare two WAV files sample by sample (golden tests).
 //
 //   loopo2-compare expected.wav actual.wav [--tolerance 1e-5]
+//                  [--skip-a N] [--skip-b N]
 //
 // Exit 0 if they have the same channel count and length and every sample
 // differs by at most the tolerance; otherwise prints where they differ and
 // exits 1.
+//
+// --skip-a / --skip-b drop the first N samples of either file before
+// comparing, to line up renders that started at different times. With a
+// skip, only the overlapping part is compared (lengths may differ).
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_events/juce_events.h>
@@ -38,20 +43,26 @@ int main (int argc, char* argv[])
         args.add (juce::CharPointer_UTF8 (argv[i]));
 
     double tolerance = 1.0e-5;
+    int skipA = 0, skipB = 0;
     juce::StringArray files;
     for (int i = 0; i < args.size(); ++i)
     {
         if (args[i] == "--tolerance" && i + 1 < args.size())
             tolerance = args[++i].getDoubleValue();
+        else if (args[i] == "--skip-a" && i + 1 < args.size())
+            skipA = juce::jmax (0, args[++i].getIntValue());
+        else if (args[i] == "--skip-b" && i + 1 < args.size())
+            skipB = juce::jmax (0, args[++i].getIntValue());
         else
             files.add (args[i]);
     }
 
     if (files.size() != 2)
     {
-        std::cerr << "usage: loopo2-compare expected.wav actual.wav [--tolerance 1e-5]" << std::endl;
+        std::cerr << "usage: loopo2-compare expected.wav actual.wav [--tolerance 1e-5] [--skip-a N] [--skip-b N]" << std::endl;
         return 2;
     }
+    const bool overlapOnly = skipA > 0 || skipB > 0;
 
     const auto cwd = juce::File::getCurrentWorkingDirectory();
     juce::AudioBuffer<float> a, b;
@@ -74,21 +85,28 @@ int main (int argc, char* argv[])
         std::cout << "channel count differs: " << a.getNumChannels() << " vs " << b.getNumChannels() << std::endl;
         ok = false;
     }
-    if (a.getNumSamples() != b.getNumSamples())
+    if (! overlapOnly && a.getNumSamples() != b.getNumSamples())
     {
         std::cout << "length differs: " << a.getNumSamples() << " vs " << b.getNumSamples() << " samples" << std::endl;
         ok = false;
     }
 
     const int channels = juce::jmin (a.getNumChannels(), b.getNumChannels());
-    const int samples = juce::jmin (a.getNumSamples(), b.getNumSamples());
+    const int samples = juce::jmin (a.getNumSamples() - skipA, b.getNumSamples() - skipB);
+    if (samples <= 0)
+    {
+        std::cout << "nothing to compare after skipping" << std::endl;
+        return 1;
+    }
+    if (overlapOnly)
+        std::cout << "comparing " << samples << " overlapping samples (skip " << skipA << " / " << skipB << ")" << std::endl;
     float maxDiff = 0.0f;
     int worstChannel = 0, worstSample = 0, firstBad = -1, badCount = 0;
 
     for (int ch = 0; ch < channels; ++ch)
     {
-        const float* pa = a.getReadPointer (ch);
-        const float* pb = b.getReadPointer (ch);
+        const float* pa = a.getReadPointer (ch) + skipA;
+        const float* pb = b.getReadPointer (ch) + skipB;
         for (int i = 0; i < samples; ++i)
         {
             const float d = std::abs (pa[i] - pb[i]);

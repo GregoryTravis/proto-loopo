@@ -4,6 +4,7 @@
 #   OUT              where to write the render
 #   GOLDEN           expected output
 #   ARGS             render arguments (|-separated)
+#   COMPARE_ONLY     if set, never write the golden (variants of a scenario)
 
 string(REPLACE "@F@" "${FIXTURES}" args "${ARGS}")
 string(REPLACE "|" ";" args "${args}")
@@ -15,7 +16,7 @@ if(NOT rc EQUAL 0)
     message(FATAL_ERROR "loopo2-render failed (${rc})")
 endif()
 
-if("$ENV{LOOPO2_UPDATE_GOLDEN}" OR NOT EXISTS "${GOLDEN}")
+if(NOT COMPARE_ONLY AND ("$ENV{LOOPO2_UPDATE_GOLDEN}" OR NOT EXISTS "${GOLDEN}"))
     get_filename_component(golden_dir "${GOLDEN}" DIRECTORY)
     file(MAKE_DIRECTORY "${golden_dir}")
     file(COPY_FILE "${OUT}" "${GOLDEN}")

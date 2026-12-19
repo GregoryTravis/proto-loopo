@@ -136,4 +136,12 @@ double MidiTimeline::getLastEventBeat() const
     return events.empty() ? 0.0 : events.back().beat;
 }
 
+std::vector<double> MidiTimeline::getTempoChangeSeconds() const
+{
+    std::vector<double> out;
+    for (size_t i = 1; i < tempo.size(); ++i)
+        out.push_back (tempo[i].startSeconds);
+    return out;
+}
+
 } // namespace loopo2::render

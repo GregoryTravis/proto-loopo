@@ -42,7 +42,17 @@ constexpr int kStoredBitDepth = 24;
 // ogg, mp3 where available). Safe to use from any non-audio thread.
 juce::AudioFormatManager& getAudioFormatManager();
 
-// Reads any supported audio file, encodes it to FLAC, and decodes it again.
+// Peak level new files are normalized to when first loaded (0 dBFS).
+constexpr float kNormalizePeak = 1.0f;
+// Files quieter than this (about -120 dBFS) are treated as silence, not boosted.
+constexpr float kSilenceThreshold = 1.0e-6f;
+
+// Scales all channels by the same gain so the loudest sample hits
+// kNormalizePeak. Returns the gain applied (1 for silence).
+float normalizePeak (juce::AudioBuffer<float>& audio);
+
+// Reads any supported audio file, normalizes it (once, at first load),
+// encodes it to FLAC, and decodes it again.
 LoopLoadResult loadLoopFromFile (const juce::File& file);
 
 // Rebuilds a loop from stored FLAC bytes (used when restoring state).

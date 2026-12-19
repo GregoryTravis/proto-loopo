@@ -8,32 +8,45 @@
 namespace loopo2::state
 {
 
-// The plugin state (what Logic stores in the project and in .aupreset files,
-// and what our .loopo2 preset files contain).
+// The plugin state: what Logic stores in the project and in .aupreset files,
+// and what our .loopo2 preset files contain.
 //
-// Format (little-endian):
-//   "LP2S"            4-byte magic
-//   payload size      uint32
-//   payload checksum  uint64, FNV-1a of the payload
-//   payload           a juce::ValueTree in JUCE's binary form
-// Binary rather than XML because it holds FLAC data; XML would base64 it.
-// The size + checksum matter: JUCE's binary ValueTree reader trusts its
-// input, and a corrupted count makes it spin for minutes or allocate
-// gigabytes. Damaged data is rejected before it gets there.
+// Layout (little-endian):
+//   "LP2S"          4-byte magic
+//   header size     uint32
+//   checksum        uint64, FNV-1a of everything after this field
+//   header          UTF-8 XML, `header size` bytes
+//   blobs           FLAC data for the loops, back to back
 //
-//   LOOPO2_STATE  stateVersion=<int>  presetName=<string>
-//     PARAMS      (the AudioProcessorValueTreeState tree, as-is)
-//     LOOPS
-//       LOOP      note=<int> output=<int> speed=<int>
-//                 name=<string> path=<string> flac=<binary>
+//   <LOOPO2_STATE stateVersion="1" presetName="...">
+//     <PARAMS> ...AudioProcessorValueTreeState XML... </PARAMS>
+//     <LOOPS>
+//       <LOOP note="48" output="0" speed="2" name="kick" path="/x/kick.wav"
+//             flacOffset="0" flacSize="123456"/>
+//     </LOOPS>
+//   </LOOPO2_STATE>
 //
-// Versioning: stateVersion is bumped whenever the layout changes in a way old
-// code can't read. On load, migrations run in order (v1->v2, v2->v3, ...)
-// until the state is current; saving always writes the current version.
-// Unknown properties/children are ignored, so additions that old code can
-// skip don't need a version bump.
+// Why this shape:
+// - The structure is XML because JUCE's XML parser copes with any input. JUCE's
+//   *binary* ValueTree reader trusts its input, and a bad count makes it spin
+//   or allocate gigabytes. The checksum alone only catches accidents.
+// - The audio is raw bytes referenced by offset/size, so there's no base64
+//   bloat, and every reference is bounds-checked.
+// - Every field is validated on load. Bad values are reported as warnings and
+//   the entry is skipped or clamped, never trusted.
+//
+// Versioning: stateVersion is bumped when the layout changes in a way old
+// code can't read. On load, migrations run in order (v1->v2, v2->v3, ...);
+// saving always writes the current version. Unknown attributes/elements are
+// ignored, so purely additive changes don't need a bump.
 
 constexpr int kCurrentVersion = 1;
+
+// Limits used when validating.
+constexpr size_t kMaxHeaderBytes = 16u * 1024u * 1024u;
+constexpr size_t kMaxFlacBytes = 512u * 1024u * 1024u;
+constexpr int kMaxNameLength = 256;
+constexpr int kMaxPathLength = 4096;
 
 namespace ids
 {
@@ -48,13 +61,14 @@ namespace ids
     inline const juce::Identifier speed        { "speed" };
     inline const juce::Identifier name         { "name" };
     inline const juce::Identifier path         { "path" };
-    inline const juce::Identifier flac         { "flac" };
+    inline const juce::Identifier flacOffset   { "flacOffset" };
+    inline const juce::Identifier flacSize     { "flacSize" };
 }
 
 struct LoopEntry
 {
     int note = 0;
-    int output = 0;
+    int output = 0;        // 0-based bus
     int speedIndex = 2;
     juce::String name;
     juce::String path;
@@ -64,33 +78,38 @@ struct LoopEntry
 struct Snapshot
 {
     juce::String presetName;
-    juce::ValueTree params;           // APVTS state; may be invalid
+    juce::ValueTree params;            // APVTS state; may be invalid
     std::vector<LoopEntry> loops;
 };
 
 struct ParseResult
 {
-    std::optional<Snapshot> snapshot;
-    juce::String error;               // why it failed, or a warning if it loaded
-    int loadedVersion = 0;            // version found in the data
+    std::optional<Snapshot> snapshot;  // empty if the data was rejected
+    juce::String error;                // why it was rejected
+    juce::StringArray warnings;        // problems in data that still loaded
+    int loadedVersion = 0;             // stateVersion found in the data
 };
 
 juce::MemoryBlock serialize (const Snapshot& snapshot);
 ParseResult deserialize (const void* data, size_t size);
 
-// The framing on its own (magic, size, checksum around a ValueTree). Exposed
-// for tests that need to hand-craft a state tree.
-juce::MemoryBlock frameTree (const juce::ValueTree& tree);
-juce::ValueTree unframeTree (const void* data, size_t size, juce::String& error);
+// The framing on its own: header XML plus blobs, wrapped with magic, size and
+// checksum. Exposed so tests can hand-craft states with a valid checksum.
+juce::MemoryBlock frame (const juce::String& headerXml, const juce::MemoryBlock& blobs);
+bool unframe (const void* data, size_t size, juce::String& headerXml, juce::MemoryBlock& blobs, juce::String& error);
 
-// A migration upgrades a tree from version N to N+1, in place.
-// migrations[i] upgrades version (i+1) to (i+2).
-using Migration = std::function<void (juce::ValueTree&)>;
+// A migration upgrades the header XML from version N to N+1, in place.
+// migrations[i] upgrades version (i+1) to (i+2). (The header is worked on as
+// XML, never converted wholesale to a ValueTree: ValueTree::fromXml asserts
+// on stray text in untrusted input.)
+using Migration = std::function<void (juce::XmlElement&)>;
 const std::vector<Migration>& getMigrations();
 
-// Runs migrations from the tree's stateVersion up to targetVersion.
-// Returns false if the tree is newer than targetVersion (left unchanged; the
-// caller may still try to read it).
-bool migrate (juce::ValueTree& tree, const std::vector<Migration>& migrations, int targetVersion);
+// Runs migrations from the header's stateVersion up to targetVersion.
+// Returns false if it's newer than targetVersion (left unchanged).
+bool migrate (juce::XmlElement& header, const std::vector<Migration>& migrations, int targetVersion);
+
+// Strict integer parsing for untrusted text: optional '-', digits only, in range.
+std::optional<juce::int64> parseInteger (const juce::String& text, juce::int64 min, juce::int64 max);
 
 } // namespace loopo2::state

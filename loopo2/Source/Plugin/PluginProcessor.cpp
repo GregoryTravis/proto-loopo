@@ -340,7 +340,7 @@ void Loopo2Processor::setStateInformation (const void* data, int sizeInBytes)
 
     // Decode outside the lock; this is the slow part.
     std::array<LoopSlot, kNumNotes> newSlots {};
-    juce::StringArray problems;
+    juce::StringArray problems (parsed.warnings);
     for (const auto& e : snap.loops)
     {
         auto result = loadLoopFromFlac (e.flac, e.name, e.path);
@@ -366,9 +366,7 @@ void Loopo2Processor::setStateInformation (const void* data, int sizeInBytes)
     }
 
     if (! problems.isEmpty())
-        setStatus (problems.joinIntoString ("; "));
-    else if (parsed.error.isNotEmpty())
-        setStatus (parsed.error);
+        setStatus (juce::String (problems.size()) + " problem(s) loading state: " + problems.joinIntoString ("; "));
     else
         setStatus ("Loaded " + juce::String ((int) snap.loops.size()) + " loops");
 

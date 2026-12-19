@@ -57,6 +57,12 @@ namespace
         if (reader == nullptr)
             return { nullptr, "Stored audio for \"" + name + "\" is not valid FLAC" };
 
+        if (! (reader->sampleRate >= 1000.0 && reader->sampleRate <= 768000.0))
+            return { nullptr, "Stored audio for \"" + name + "\" has an impossible sample rate" };
+
+        if (reader->numChannels < 1 || reader->numChannels > 8)
+            return { nullptr, "Stored audio for \"" + name + "\" has an impossible channel count" };
+
         if (reader->lengthInSamples <= 0)
             return { nullptr, "\"" + name + "\" is empty" };
 
@@ -74,6 +80,20 @@ namespace
         sample->flacData = flacBytes;
         return { sample, {} };
     }
+}
+
+float normalizePeak (juce::AudioBuffer<float>& audio)
+{
+    float peak = 0.0f;
+    for (int ch = 0; ch < audio.getNumChannels(); ++ch)
+        peak = juce::jmax (peak, audio.getMagnitude (ch, 0, audio.getNumSamples()));
+
+    if (peak < kSilenceThreshold || ! std::isfinite (peak))
+        return 1.0f;   // silence (or garbage): don't blow up the noise floor
+
+    const float gain = kNormalizePeak / peak;
+    audio.applyGain (gain);
+    return gain;
 }
 
 LoopLoadResult makeLoopFromAudio (const juce::AudioBuffer<float>& audio, double sampleRate, const juce::String& name)
@@ -109,6 +129,10 @@ LoopLoadResult loadLoopFromFile (const juce::File& file)
     const auto numSamples = (int) reader->lengthInSamples;
     juce::AudioBuffer<float> audio (numChannels, numSamples);
     reader->read (&audio, 0, numSamples, 0, true, numChannels > 1);
+
+    // New files are normalized once, here. Restoring a state or preset
+    // (loadLoopFromFlac) uses the stored, already-normalized audio as-is.
+    normalizePeak (audio);
 
     juce::MemoryBlock flacBytes;
     if (! encodeFlac (audio, reader->sampleRate, flacBytes))

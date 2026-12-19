@@ -89,7 +89,14 @@ loopo2_console_app(loopo2-render
     Tools/render/RenderMain.cpp
     Tools/render/MidiTimeline.cpp
     Tools/render/Fixtures.cpp
-    Tools/render/HostedState.cpp)
+    Tools/render/HostedState.cpp
+    Tools/render/AuRegistration.cpp)
+
+# `--plugin au` / `--plugin vst3` mean this build's own bundles.
+target_compile_definitions(loopo2-render PRIVATE
+    "LOOPO2_BUILT_AU=\"$<TARGET_BUNDLE_DIR:Loopo2_AU>\""
+    "LOOPO2_BUILT_VST3=\"$<TARGET_BUNDLE_DIR:Loopo2_VST3>\"")
+add_dependencies(loopo2-render Loopo2_AU Loopo2_VST3)
 
 loopo2_console_app(loopo2-compare
     Tools/compare/CompareMain.cpp)

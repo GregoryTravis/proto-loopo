@@ -62,6 +62,26 @@ public:
             expect (p.getStatus().contains ("Couldn't"));
         }
 
+        beginTest ("a loop with undecodable audio is reported; the rest still load");
+        {
+            state::Snapshot snap;
+            state::LoopEntry good, bad;
+            good.note = 60; good.name = "good"; good.flac = makeLoop (0.3f)->flacData;
+            bad.note = 61;  bad.name = "bad";
+            bad.flac = juce::MemoryBlock ("fLaC", 4);
+            juce::Random rng (3);
+            for (int i = 0; i < 2000; ++i)
+                bad.flac.append (&i, 1);   // FLAC magic, then junk
+            snap.loops = { good, bad };
+            const auto blob = state::serialize (snap);
+
+            Loopo2Processor p;
+            p.setStateInformation (blob.getData(), (int) blob.getSize());
+            expect (p.getSlot (60).sample != nullptr);
+            expect (p.getSlot (61).sample == nullptr);
+            expect (p.getStatus().contains ("problem"), p.getStatus());
+        }
+
         beginTest ("processBlock renders a held note with no playhead (free-run)");
         {
             Loopo2Processor p;

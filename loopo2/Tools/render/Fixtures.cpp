@@ -143,7 +143,13 @@ bool writeFixtures (const juce::File& dir, juce::String& error)
                       { { 50, 2.0, 4.0 } }, error)
         // Two loops held together; route them to different buses.
         && writeMidi (dir.getChildFile ("routing.mid"), { { 0.0, 120.0 } },
-                      { { 48, 0.0, 6.0 }, { 50, 0.0, 6.0 } }, error);
+                      { { 48, 0.0, 6.0 }, { 50, 0.0, 6.0 } }, error)
+        // Start-offset test: rendered from several start beats, the parts that
+        // overlap must be identical. All notes start at beat >= 3, and the
+        // tempo only changes after beat 8, so every start lands on whole
+        // samples (120 bpm at 16 kHz = 8000 samples per beat).
+        && writeMidi (dir.getChildFile ("offsets.mid"), { { 0.0, 120.0 }, { 8.0, 90.0 } },
+                      { { 48, 3.0, 11.0 }, { 50, 4.5, 9.5 }, { 52, 9.0, 12.0 } }, error);
 }
 
 } // namespace loopo2::render
