@@ -117,7 +117,9 @@ AudioBuffer<float> *readLoop(const String &filename) {
   return ab;
 }
 
-std::vector<AudioBuffer<float>*> *readLoopDir(const String dirname) {
+// Appends each file that loaded successfully to loadedFiles, in the same
+// order as the returned buffers.
+std::vector<AudioBuffer<float>*> *readLoopDir(const String dirname, std::vector<File> &loadedFiles) {
   std::vector<AudioBuffer<float>*> *abs = new std::vector<AudioBuffer<float>*>();
    
   double elapsed;
@@ -138,6 +140,7 @@ std::vector<AudioBuffer<float>*> *readLoopDir(const String dirname) {
       auto loop = readLoop(*it);
       if (loop != nullptr) {
         abs->push_back(loop);
+        loadedFiles.push_back(File(*it));
       }
     }
   }
@@ -163,7 +166,7 @@ public:
   LoopBank(const String dn)
     : dirName(dn)
   {
-    abs = readLoopDir(dirName);
+    abs = readLoopDir(dirName, files);
     streamers = new std::vector<ResamplingLoopStreamer*>();
     /* ons = new std::vector<bool>(abs->size(), false); */
 
@@ -219,6 +222,11 @@ public:
     return dirName;
   }
 
+  // The files backing each streamer, index-aligned with isOn().
+  const std::vector<File>& getFiles() const {
+    return files;
+  }
+
   // Returns false if out of range.
   bool isOn(int index) {
     if (index < 0 || index >= streamers->size()) {
@@ -233,6 +241,7 @@ private:
   const String dirName;
   std::vector<AudioBuffer<float>*> *abs;
   std::vector<ResamplingLoopStreamer*> *streamers;
+  std::vector<File> files;
   /* std::vector<bool> *ons; */
   const int firstNote = 72 - 24;
 };
@@ -324,6 +333,12 @@ public:
     {
         auto command = makeCommand (std::forward<Item> (item));
 
+        // AbstractFifo is single-producer. Pushes normally come from the
+        // message thread, but hosts may call setStateInformation from another
+        // thread, so serialize writers. The audio thread only reads and never
+        // takes this lock.
+        const std::lock_guard<std::mutex> producerLock (pushMutex);
+
         abstractFifo.write (1).forEach ([&] (int index)
         {
             buffer[size_t (index)] = std::move (command);
@@ -348,6 +363,7 @@ private:
 
     std::vector<std::unique_ptr<Command<Proc>>> buffer;
     AbstractFifo abstractFifo;
+    std::mutex pushMutex;
 };
 
 //==============================================================================
@@ -2090,11 +2106,9 @@ private:
         loopBank = value.get();
         /* juce::Logger::getCurrentLogger()->writeToLog("WV dm listener got loop bank"); */
         auto &afm = dataModel.getAudioFormatManager();
-        const String &loopBankDir = value.get()->getDirName();
         loopBankThumbnails.clear();
-        for (DirectoryEntry entry : RangedDirectoryIterator (File(loopBankDir), false)) {
-          auto file = entry.getFile();
-          // AudioFormatReader *afr = manager.createReaderFor(file);
+        // Same files, same order as the bank's streamers, so tile i is loop i.
+        for (const File &file : value->getFiles()) {
           loopBankThumbnails.emplace_back(4, afm, thumbnailCache);
           auto &thumbnail = loopBankThumbnails.back();
           thumbnail.setSource(new FileInputSource(file));
@@ -2718,10 +2732,15 @@ public:
             : loopBank(lb)
           {}
 
+          // Runs on the audio thread. The processor takes ownership of the
+          // new bank and the old one moves into this command object, which
+          // stays in its FIFO slot until a later push() overwrites it on the
+          // message thread. So the audio thread never frees a bank, and never
+          // holds a pointer to one that has been freed.
           void operator() (SamplerAudioProcessor& proc)
           {
-            // TODO delete old?
-            proc.loopBank = loopBank.get();
+            std::swap (proc.loopBankOwner, loopBank);
+            proc.loopBank = proc.loopBankOwner.get();
           }
 
         private:
@@ -3170,7 +3189,10 @@ private:
         //jassert(getMainBusNumOutputChannels() == 2);
 
         AudioPlayHead *ph = getPlayHead();
-        Optional<AudioPlayHead::PositionInfo> pio = ph->getPosition();
+        Optional<AudioPlayHead::PositionInfo> pio;
+        if (ph != nullptr) {
+          pio = ph->getPosition();
+        }
 
         //synchronizeWithPlayHead();
         if (loopBank != nullptr) {
@@ -3256,7 +3278,9 @@ private:
         }
 
         shew("loading " + ppp.getLoopBankPath());
-        dataModel.setLoopBank(std::unique_ptr<LoopBank>(new LoopBank(ppp.getLoopBankPath())), nullptr);
+        if (ppp.getLoopBankPath().isNotEmpty()) {
+          dataModel.setLoopBank(std::unique_ptr<LoopBank>(new LoopBank(ppp.getLoopBankPath())), nullptr);
+        }
 
         /* loadLoopBankFromParamMaybe(); */
     }
@@ -3271,6 +3295,9 @@ private:
     }
 
     /* String *loopBankPath; */
+    // loopBankOwner keeps the bank alive; loopBank is a convenience alias.
+    // Both are only touched on the audio thread (via SetLoopBankCommand).
+    std::shared_ptr<LoopBank> loopBankOwner;
     LoopBank *loopBank;
 
 /*     juce::AudioBuffer<float> *myLoop; */

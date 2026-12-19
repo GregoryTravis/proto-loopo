@@ -1,7 +1,9 @@
 #ifndef RESAMPLING_LOOP_STREAMER
 #define RESAMPLING_LOOP_STREAMER
 
+#include <atomic>
 #include <cmath>
+#include <limits>
 
 #pragma once
 
@@ -65,6 +67,13 @@ class ResamplingLoopStreamer {
 
       int destNumSamples = dest.getNumSamples();
       int destNumChannels = dest.getNumChannels();
+
+      // Nothing sensible to play from an empty source or into an empty dest;
+      // bail before any of the modulo / division below can blow up.
+      if (srcNumSamples <= 0 || srcNumChannels <= 0 || destNumChannels <= 0 || sampleRate <= 0.0) {
+        timeInSamples += destNumSamples;
+        return;
+      }
 
       const float * const * readPtrs = src->getArrayOfReadPointers();
       float *const * writePtrs = dest.getArrayOfWritePointers();
@@ -152,8 +161,9 @@ class ResamplingLoopStreamer {
     }
 
     // A note is on if it's not in asr_off.
+    // Called from the GUI thread while the audio thread writes it.
     bool isOn() {
-      return isNoteOn;
+      return isNoteOn.load(std::memory_order_relaxed);
     }
 
   private:
@@ -164,6 +174,10 @@ class ResamplingLoopStreamer {
       double loopsPerSecond = loopsPerMinute / 60.0;
       double secondsPerLoop = 1.0 / loopsPerSecond;
       double samplesPerLoopD = secondsPerLoop * sampleRate;
+      if (!(samplesPerLoopD >= 1.0 && samplesPerLoopD < (double) std::numeric_limits<int>::max())) {
+        // Absurd bpm / sample rate; don't divide by zero or overflow.
+        return;
+      }
       // Quantizing this value only because I can't quite wrap my head around
       // not doing it, but it would probably work fine. TODO: try it.
       int samplesPerLoop = (int) samplesPerLoopD;
@@ -173,11 +187,22 @@ class ResamplingLoopStreamer {
       for (int64 i = 0; i < destNumSamples; ++i) {
         // TODO incrementalize
         int64 timeInSamplesInLoop = timeInSamples + i;
+        // The host can report negative times (count-in, pre-roll, positions
+        // before the project start). C++ % keeps the sign of the dividend, so
+        // wrap into [0, samplesPerLoop) or we index before the start of src.
         int64 sampleWithinRealtimeLoop = timeInSamplesInLoop % samplesPerLoop;
+        if (sampleWithinRealtimeLoop < 0) {
+          sampleWithinRealtimeLoop += samplesPerLoop;
+        }
         double sampleWithinSrcLoopUnModded = (((double) sampleWithinRealtimeLoop) / ((double) samplesPerLoop)) * srcNumSamples;
         double sampleWithinSrcLoop = fmod(sampleWithinSrcLoopUnModded, (double) srcNumSamples);
-        int64 swslI = (int) sampleWithinSrcLoop;
+        int64 swslI = (int64) sampleWithinSrcLoop;
         double swslF = sampleWithinSrcLoop - swslI;
+        // Belt and braces against floating-point edge cases.
+        if (swslI < 0 || swslI >= srcNumSamples) {
+          swslI = 0;
+          swslF = 0.0;
+        }
         int64 swslI2 = swslI + 1;
 
         // TODO comment out
@@ -222,7 +247,7 @@ class ResamplingLoopStreamer {
       if (pio.hasValue()) {
         AudioPlayHead::PositionInfo &pi = *pio;
         Optional<double> bpmo = pi.getBpm();
-        if (bpmo.hasValue()) {
+        if (bpmo.hasValue() && *bpmo > 0.0) {
           bpm = *bpmo;
         }
         Optional<int64_t> tiso = pi.getTimeInSamples();
@@ -245,7 +270,7 @@ class ResamplingLoopStreamer {
     double bpm;
     int64 playheadTimeInSamples;
     int64 timeInSamples;
-    bool isNoteOn;
+    std::atomic<bool> isNoteOn;
     ASR asr;
     float eg;
 };
