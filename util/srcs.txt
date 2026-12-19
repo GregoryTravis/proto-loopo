@@ -1,0 +1,6 @@
+../combo0/loops/x1.wav
+../two-hand-0/loops/x012.wav
+../two-hand-0/loops/x007.wav
+../two-hand-0/loops/x011.wav
+../two-hand-0/loops/x010.wav
+../two-hand-0/loops/x022.wav

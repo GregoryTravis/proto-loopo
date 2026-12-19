@@ -1,0 +1,63 @@
+I would like a python 3 script that reads a 'bank spec' file , uses its contents
+to locate files, and then copies those files into a destination directory.
+
+Each line in the bank spec consists of a directory stub and one or more note indices. The directory stub
+is translated into a full dir path (the "source dir") and the note index is translated into a file
+within that directory.
+
+Example line:
+====
+two-hand-0 c3 g2 a2 b2 bb2 bb3 d#2
+====
+
+This denotes the dir stub 'two-hand-0' and 7 note indices.
+
+Translating a dir stub is just "xxx" => $HOME/loopo-banks/xxx/loops.
+
+A note index refers to a musical scale note, possibly with flat or sharp indicators, and
+an octave number, e.g. "c2", "d#3", "eb1". Note that 'b' means 'the note b' if it's the first
+char, and it means 'flat' if it's the (options) second char. After the required first char and
+the optional second char is a required integer.
+
+From the note index we compute a note offset. The notes are ordered chromatically.
+c2 => 0
+c#2 => 1
+db2 => 1
+g2 => 7
+c3 => 12
+c4 => 24
+
+The first, required note char is case-insensitive, so "C4" == "c4".
+
+The note offset should be non-negative.
+
+Finally we must convert the note offset to a file in the dir specified by the dir stub.
+To do this, order the files in the source dir as if sorted by standard unix 'sort' with no
+args. (The files are numbered, but don't sort them in numerical order, use the default
+'sort' ordering that sorts the entire filename alphabetically.) This ordering produces an
+order list of those files, and the note offset is used as a 0-based index into it.
+
+Thus "c2" will denote the first file in that list, by that ordering.
+
+Thus each line denotes a sequence of absolute paths to files in the target dirs.
+The file as a whole denotes a sequence of absolute paths, the concatenation of the
+files denoted by each line.
+
+Once you have the full list, copy them into the dest dir, but rename them like "xnnn.wav"
+where 'nnn' is a left-sero-padded integer. Thus, they become 'x000.wav', 'x001.wav', etc.
+
+The file will be called collect-bank.py. It is run like this:
+$ ./collect-bank.py bank-spec.txt dest-dir
+
+If the dest dir isn't empty, clear it out, but only if it's called "loops" and only
+contains files ending in ".wav". If it has any other files, error out.
+All the source files must exist, or error out.
+Include a dry run flag.
+Running with --help or the wrong argument list errors out with help text.
+Ignore blank lines and lines starting with #.
+
+Example file:
+====
+combo c#2
+two-hand-0 c3 g2 a2 b2 bb2 bb3 d#2
+====
