@@ -148,6 +148,50 @@ public:
             expect (true, "no crash");
         }
 
+        beginTest ("linear interpolation setting: saved with the state, and changes the sound");
+        {
+            // A loop with a curve in it (linear and cubic interpolation differ).
+            auto curved = makeLoopFromAudio ([]
+            {
+                juce::AudioBuffer<float> b (1, 37);
+                for (int i = 0; i < 37; ++i)
+                    b.setSample (0, i, 0.5f * (float) std::sin (i * 0.9));
+                return b;
+            }(), 44100.0, "curve").sample;
+
+            auto render = [&] (bool linear)
+            {
+                Loopo2Processor p;
+                p.setLoop (60, curved);
+                p.getParameters().getParameter (Loopo2Processor::kLinearInterpolationParamId)
+                    ->setValueNotifyingHost (linear ? 1.0f : 0.0f);
+                p.prepareToPlay (44100.0, 512);
+                juce::AudioBuffer<float> buffer (p.getTotalNumOutputChannels(), 512);
+                juce::MidiBuffer midi;
+                midi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 0);
+                p.processBlock (buffer, midi);
+                p.releaseResources();
+                return buffer;
+            };
+            const auto cubic = render (false), linear = render (true);
+            float maxDiff = 0.0f;
+            for (int i = 100; i < 512; ++i)
+                maxDiff = juce::jmax (maxDiff, std::abs (cubic.getSample (0, i) - linear.getSample (0, i)));
+            expectGreaterThan (maxDiff, 1.0e-3f, "linear and cubic sound different");
+
+            Loopo2Processor a;
+            expect (a.getParameters().getRawParameterValue (Loopo2Processor::kLinearInterpolationParamId)->load() < 0.5f,
+                    "cubic by default");
+            a.getParameters().getParameter (Loopo2Processor::kLinearInterpolationParamId)->setValueNotifyingHost (1.0f);
+            juce::MemoryBlock saved;
+            a.getStateInformation (saved);
+            Loopo2Processor b;
+            b.setStateInformation (saved.getData(), (int) saved.getSize());
+            expect (b.getParameters().getRawParameterValue (Loopo2Processor::kLinearInterpolationParamId)->load() >= 0.5f,
+                    "restored from state");
+            expect (! b.getParameters().getParameter (Loopo2Processor::kLinearInterpolationParamId)->isAutomatable());
+        }
+
         beginTest ("bus layouts");
         {
             Loopo2Processor p;

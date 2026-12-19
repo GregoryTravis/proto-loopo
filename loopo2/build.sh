@@ -12,6 +12,9 @@
 #   ./build.sh --release       release build
 #   ./build.sh --debug         unoptimized dev build with assertions, for a
 #                              debugger (build-debug/)
+#   ./build.sh --intel         build for Intel (x86_64) instead of Apple Silicon
+#   ./build.sh --universal     build for both (takes about twice as long)
+#                              (switching architecture rebuilds everything)
 #   ./build.sh --test          ... then run the whole test suite (ctest):
 #                              unit tests, golden renders built-in and through
 #                              the real AU (registered in-process, not
@@ -34,6 +37,7 @@ DIR=build
 RUN_TESTS=0
 RUN_AUVAL=0
 INSTALL=OFF
+ARCHS=arm64
 
 for arg in "$@"; do
   case "$arg" in
@@ -42,6 +46,8 @@ for arg in "$@"; do
     --test)    RUN_TESTS=1 ;;
     --install) INSTALL=ON ;;
     --auval)   RUN_AUVAL=1 ;;
+    --intel)   ARCHS=x86_64 ;;
+    --universal) ARCHS="arm64;x86_64" ;;
     --xcode)
       cmake -S . -B build-xcode -G Xcode -DLOOPO2_IDENTITY=dev
       echo "Open build-xcode/Loopo2.xcodeproj"
@@ -50,12 +56,24 @@ for arg in "$@"; do
   esac
 done
 
+# On Apple Silicon, CMake and Ninja should be native: under Rosetta,
+# everything they start (the compiler too) gets Intel slices. (Compiles go
+# through Tools/arm64-launch.sh anyway; this is just a heads-up.)
+if [ "$(uname -m)" = arm64 ]; then
+  for tool in cmake ninja; do
+    if ! file -L "$(command -v "$tool")" | grep -q arm64; then
+      echo "warning: $(command -v "$tool") isn't an Apple Silicon build (it runs under Rosetta)" >&2
+    fi
+  done
+fi
+
 if [ "$IDENTITY" = release ]; then NAME=Loopo2; CODE=Lop2; else NAME=Loopo2Dev; CODE=Lp2D; fi
 
-cmake -S . -B "$DIR" -G Ninja -DCMAKE_BUILD_TYPE="$CONFIG" -DLOOPO2_IDENTITY="$IDENTITY" -DLOOPO2_INSTALL="$INSTALL"
+cmake -S . -B "$DIR" -G Ninja -DCMAKE_BUILD_TYPE="$CONFIG" -DLOOPO2_IDENTITY="$IDENTITY" \
+      -DLOOPO2_INSTALL="$INSTALL" -DCMAKE_OSX_ARCHITECTURES="$ARCHS"
 cmake --build "$DIR"
 
-echo "== Built $NAME ($CONFIG):"
+echo "== Built $NAME ($CONFIG, $ARCHS):"
 ls -d "$DIR"/Loopo2_artefacts/"$CONFIG"/*/"$NAME".* 2>/dev/null || true
 
 if [ "$RUN_TESTS" = 1 ]; then
@@ -69,8 +87,13 @@ if [ "$RUN_AUVAL" = 1 ]; then
   fi
   if ! auval -a 2>/dev/null | grep -q "aumu $CODE Mrtl"; then
     echo "auval: the system hasn't registered $NAME yet. Wait a moment, or run" >&2
-    echo "       killall -9 AudioComponentRegistrar   (it restarts by itself), then retry." >&2
+    echo "       killall -9 -u \$(id -un) AudioComponentRegistrar   (it restarts by itself), then retry." >&2
     exit 1
   fi
-  auval -strict -v aumu "$CODE" Mrtl
+  if ! auval -strict -v aumu "$CODE" Mrtl; then
+    echo "auval failed. If it says it can't open the component right after a reinstall" >&2
+    echo "(e.g. an Intel build was installed before), macOS's component cache is stale: run" >&2
+    echo "       killall -9 -u \$(id -un) AudioComponentRegistrar   (it restarts by itself), then retry." >&2
+    exit 1
+  fi
 fi

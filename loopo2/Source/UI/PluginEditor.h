@@ -37,6 +37,7 @@ private:
     void savePresetClicked();
     void loadFolderClicked();
     void scrollToNote (int note);
+    void updateAdvancedVisibility();
 
     Loopo2Processor& loopo;
 
@@ -48,6 +49,11 @@ private:
     juce::Label speedLabel { {}, "Speed:" };
     juce::ComboBox globalSpeed;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> globalSpeedAttachment;
+
+    // Advanced panel: a row under the top bar, shown by the Advanced button.
+    juce::TextButton advancedButton { "Advanced" };
+    juce::ToggleButton linearInterpolation { "Linear interpolation (like v1; default is cubic)" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> linearInterpolationAttachment;
 
     juce::Viewport viewport;
     juce::Component rowsHolder;

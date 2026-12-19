@@ -1,5 +1,26 @@
 cmake_minimum_required(VERSION 3.22)
 
+# Apple Silicon by default; "x86_64" for Intel, "arm64;x86_64" for universal
+# (build.sh --intel / --universal). Set before project(): without it CMake
+# builds for the architecture *it* runs as, and the CMake in /usr/local
+# (Intel Homebrew) runs under Rosetta, so everything came out x86_64 only.
+set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Architectures to build")
+
+# Run the compiler and linker natively on Apple Silicon. A process started by
+# an Intel (Rosetta) process gets the Intel half of a universal binary, so
+# with the Intel CMake/Ninja in /usr/local, Xcode's clang ran under Rosetta.
+# Launching each compile/link through Tools/arm64-launch.sh (`arch -arm64`)
+# avoids that. (One path, not "arch -arm64": JUCE passes the launcher on to
+# its juceaide sub-build, where a space breaks it.)
+execute_process(COMMAND sysctl -n hw.optional.arm64 OUTPUT_VARIABLE _loopo2_arm_host
+                OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(_loopo2_arm_host STREQUAL "1")
+    foreach(lang C CXX OBJC OBJCXX)
+        set(CMAKE_${lang}_COMPILER_LAUNCHER "${CMAKE_CURRENT_SOURCE_DIR}/Tools/arm64-launch.sh" CACHE STRING "")
+        set(CMAKE_${lang}_LINKER_LAUNCHER "${CMAKE_CURRENT_SOURCE_DIR}/Tools/arm64-launch.sh" CACHE STRING "")
+    endforeach()
+endif()
+
 project(Loopo2 VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -58,8 +79,7 @@ set(LOOPO2_JUCE_MODULES
 set(LOOPO2_COMMON_DEFS
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
-    JUCE_USE_FLAC=1
-    JUCE_DISPLAY_SPLASH_SCREEN=0)
+    JUCE_USE_FLAC=1)
 
 # ---------------------------------------------------------------------------
 # The plugin. Identity is deliberately different from v1 ("SamplerPlugin",

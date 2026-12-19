@@ -28,6 +28,16 @@ Loopo2Editor::Loopo2Editor (Loopo2Processor& p)
         loopo.getParameters(), Loopo2Processor::kGlobalSpeedParamId, globalSpeed);
     addAndMakeVisible (globalSpeed);
 
+    advancedButton.setClickingTogglesState (true);
+    advancedButton.setTooltip ("Show or hide advanced settings");
+    advancedButton.onClick = [this] { updateAdvancedVisibility(); };
+    addAndMakeVisible (advancedButton);
+    linearInterpolation.setTooltip ("Resample loops with linear interpolation, as Loopo v1 did. "
+                                    "Cubic (the default) is smoother. Saved with the plugin's state.");
+    linearInterpolationAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (
+        loopo.getParameters(), Loopo2Processor::kLinearInterpolationParamId, linearInterpolation);
+    addChildComponent (linearInterpolation);
+
     // High notes at the top, like a piano roll.
     rows.resize (kNumNotes);
     for (int note = kNumNotes - 1; note >= 0; --note)
@@ -67,13 +77,20 @@ void Loopo2Editor::resized()
 
     auto top = r.removeFromTop (28);
     presetLabel.setBounds (top.removeFromLeft (52));
-    presetName.setBounds (top.removeFromLeft (juce::jmax (100, top.getWidth() - 470)).reduced (0, 2));
+    presetName.setBounds (top.removeFromLeft (juce::jmax (100, top.getWidth() - 550)).reduced (0, 2));
     top.removeFromLeft (6);
     loadPresetButton.setBounds (top.removeFromLeft (100).reduced (2));
     savePresetButton.setBounds (top.removeFromLeft (100).reduced (2));
     loadFolderButton.setBounds (top.removeFromLeft (100).reduced (2));
+    advancedButton.setBounds (top.removeFromRight (76).reduced (2));
     globalSpeed.setBounds (top.removeFromRight (80).reduced (0, 2));
     speedLabel.setBounds (top.removeFromRight (50));
+
+    if (advancedButton.getToggleState())
+    {
+        auto panel = r.removeFromTop (26);
+        linearInterpolation.setBounds (panel.removeFromLeft (360));
+    }
 
     statusLabel.setBounds (r.removeFromBottom (22));
     r.removeFromTop (4);
@@ -92,6 +109,12 @@ void Loopo2Editor::resized()
         const int visibleRows = viewport.getHeight() / kRowHeight;
         scrollToNote (Loopo2Processor::kDefaultFirstNote + juce::jmax (0, visibleRows - 3));
     }
+}
+
+void Loopo2Editor::updateAdvancedVisibility()
+{
+    linearInterpolation.setVisible (advancedButton.getToggleState());
+    resized();
 }
 
 void Loopo2Editor::scrollToNote (int note)

@@ -150,3 +150,48 @@ foreach(bank IN LISTS _banks)
     loopo2_golden(bank-${bank} bank-${bank}
         --midi @F@/tour.mid --loop-dir "${LOOPO2_BANKS_DIR}/${bank}/loops" ${_common})
 endforeach()
+
+# ---------------------------------------------------------------------------
+# v1 comparison: with linear interpolation (the Advanced setting; v1 was
+# linear) and no normalization (v1 had none), v2 must sound like v1 for every
+# bank, at a steady 120 bpm (v1 only follows the beat at a constant tempo, and
+# its loop length is whole samples, exact at 120 bpm / 16 kHz).
+#
+# MIDI: v1 applies a block's MIDI after rendering it, so a note starts at the
+# next block. Both sides get notes at block starts, v1 one block early, so
+# they start at the same sample. Blocks of 500 samples line up with the beat
+# (8000 samples). The first beat is skipped: v1 can't get its first note
+# early enough. The installed v1 predates the negative-time fix, so these
+# start at bar 1, not before it.
+#
+# Needs v1 installed (LOOPO2_V1_COMPONENT). The render tool runs as
+# LOOPO2_V1_ARCH, the v1 binary's architecture.
+set(LOOPO2_V1_COMPONENT "$ENV{HOME}/Library/Audio/Plug-Ins/Components/SamplerPlugin.component"
+    CACHE PATH "Loopo v1 AU for the v1 comparison tests")
+set(LOOPO2_V1_ARCH "arm64" CACHE STRING "Architecture of the v1 binary")
+set(LOOPO2_V1_LIMIT_DB "-50" CACHE STRING "Largest allowed v1/v2 difference, dB relative RMS")
+
+if(IS_DIRECTORY "${LOOPO2_V1_COMPONENT}")
+    foreach(bank IN LISTS _banks)
+        string(JOIN "|" _v1args --midi @F@/tour-steady.mid --start-beat 0 --sr 16000 --block 500 --tail 0.5)
+        add_test(NAME v1compare-${bank}
+            COMMAND ${CMAKE_COMMAND}
+                -DRENDER=$<TARGET_FILE:loopo2-render>
+                -DCOMPARE=$<TARGET_FILE:loopo2-compare>
+                -DV1=${LOOPO2_V1_COMPONENT}
+                -DARCH=${LOOPO2_V1_ARCH}
+                "-DBANK=${LOOPO2_BANKS_DIR}/${bank}/loops"
+                -DFIXTURES=${LOOPO2_FIXTURES_DIR}
+                -DOUTDIR=${LOOPO2_RENDER_DIR}/v1compare
+                -DNAME=${bank}
+                -DLIMIT=${LOOPO2_V1_LIMIT_DB}
+                -DSKIP=8000
+                "-DARGS=${_v1args}"
+                "-DV1_ARGS=--midi-at-block-start|--midi-one-block-early"
+                "-DV2_ARGS=--midi-at-block-start|--no-normalize|--interp|linear"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/Tests/RunV1Compare.cmake)
+        set_tests_properties(v1compare-${bank} PROPERTIES FIXTURES_REQUIRED loopo2_fixtures)
+    endforeach()
+else()
+    message(STATUS "Loopo2: v1 not found at ${LOOPO2_V1_COMPONENT}; v1 comparison tests skipped")
+endif()

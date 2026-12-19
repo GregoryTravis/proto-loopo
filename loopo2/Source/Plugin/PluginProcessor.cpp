@@ -16,6 +16,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout Loopo2Processor::createParam
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
     layout.add (std::make_unique<juce::AudioParameterChoice> (
         juce::ParameterID { kGlobalSpeedParamId, 1 }, "Global Speed", speedNames, kDefaultSpeedIndex));
+    layout.add (std::make_unique<juce::AudioParameterBool> (
+        juce::ParameterID { kLinearInterpolationParamId, 1 }, "Linear Interpolation", false,
+        juce::AudioParameterBoolAttributes().withAutomatable (false)));
     return layout;
 }
 
@@ -34,6 +37,7 @@ Loopo2Processor::Loopo2Processor()
       parameters (*this, nullptr, "PARAMS", createParameterLayout())
 {
     globalSpeedParam = parameters.getRawParameterValue (kGlobalSpeedParamId);
+    linearInterpolationParam = parameters.getRawParameterValue (kLinearInterpolationParamId);
     std::lock_guard<std::mutex> lock (modelLock);
     publishTable();
 }
@@ -134,6 +138,7 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     }
 
     const double globalSpeed = speedForIndex ((int) std::lround (globalSpeedParam->load()));
+    engine.setLinearInterpolation (linearInterpolationParam->load() >= 0.5f);
     engine.process (activeTable, transport, globalSpeed, midi, outputs, numSamples);
 
     midi.clear();

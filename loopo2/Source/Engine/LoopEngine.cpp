@@ -190,6 +190,12 @@ void LoopEngine::renderSegment (const LoopTable& table, double globalSpeed, cons
             const int im1 = i0 == 0 ? n - 1 : i0 - 1;
             const int i1  = i0 + 1 >= n ? 0 : i0 + 1;
             const int i2  = i1 + 1 >= n ? 0 : i1 + 1;
+            if (linearInterpolation)
+            {
+                l = srcL[i0] + t * (srcL[i1] - srcL[i0]);
+                r = srcR[i0] + t * (srcR[i1] - srcR[i0]);
+                return;
+            }
             l = hermite (srcL[im1], srcL[i0], srcL[i1], srcL[i2], t);
             r = hermite (srcR[im1], srcR[i0], srcR[i1], srcR[i2], t);
         };

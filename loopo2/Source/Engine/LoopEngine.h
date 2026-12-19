@@ -53,6 +53,10 @@ public:
 
     const TransportTracker& getTransport() const noexcept { return transport; }
 
+    // Linear instead of cubic interpolation, as v1 did (the plugin's
+    // Advanced > Linear interpolation setting).
+    void setLinearInterpolation (bool shouldBeLinear) noexcept { linearInterpolation = shouldBeLinear; }
+
 private:
     struct Voice
     {
@@ -67,6 +71,7 @@ private:
     void publishSounding() noexcept;
 
     double sampleRate = 44100.0;
+    bool linearInterpolation = false;
     float attackStep = 1.0f;
     float releaseStep = 1.0f;
     TransportTracker transport;

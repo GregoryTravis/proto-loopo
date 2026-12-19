@@ -108,7 +108,7 @@ LoopLoadResult makeLoopFromAudio (const juce::AudioBuffer<float>& audio, double 
     return decodeFlac (flacBytes, name, {});
 }
 
-LoopLoadResult loadLoopFromFile (const juce::File& file)
+LoopLoadResult loadLoopFromFile (const juce::File& file, bool normalize)
 {
     const auto name = file.getFileNameWithoutExtension();
 
@@ -132,7 +132,8 @@ LoopLoadResult loadLoopFromFile (const juce::File& file)
 
     // New files are normalized once, here. Restoring a state or preset
     // (loadLoopFromFlac) uses the stored, already-normalized audio as-is.
-    normalizePeak (audio);
+    if (normalize)
+        normalizePeak (audio);
 
     juce::MemoryBlock flacBytes;
     if (! encodeFlac (audio, reader->sampleRate, flacBytes))

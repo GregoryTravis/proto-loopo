@@ -1,7 +1,7 @@
 // loopo2-compare: compare two WAV files sample by sample (golden tests).
 //
 //   loopo2-compare expected.wav actual.wav [--tolerance 1e-5]
-//                  [--skip-a N] [--skip-b N]
+//                  [--skip-a N] [--skip-b N] [--max-relative-rms DB]
 //
 // Exit 0 if they have the same channel count and length and every sample
 // differs by at most the tolerance; otherwise prints where they differ and
@@ -10,6 +10,10 @@
 // --skip-a / --skip-b drop the first N samples of either file before
 // comparing, to line up renders that started at different times. With a
 // skip, only the overlapping part is compared (lengths may differ).
+//
+// --max-relative-rms DB passes if the RMS of the difference is at most DB
+// relative to the first file's RMS (e.g. -50), instead of the per-sample
+// tolerance. For comparisons that are close but not exact (v1 vs v2).
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_events/juce_events.h>
@@ -44,6 +48,7 @@ int main (int argc, char* argv[])
 
     double tolerance = 1.0e-5;
     int skipA = 0, skipB = 0;
+    double maxRelativeRms = 1.0;   // > 0: not used
     juce::StringArray files;
     for (int i = 0; i < args.size(); ++i)
     {
@@ -53,6 +58,8 @@ int main (int argc, char* argv[])
             skipA = juce::jmax (0, args[++i].getIntValue());
         else if (args[i] == "--skip-b" && i + 1 < args.size())
             skipB = juce::jmax (0, args[++i].getIntValue());
+        else if (args[i] == "--max-relative-rms" && i + 1 < args.size())
+            maxRelativeRms = args[++i].getDoubleValue();
         else
             files.add (args[i]);
     }
@@ -102,6 +109,7 @@ int main (int argc, char* argv[])
         std::cout << "comparing " << samples << " overlapping samples (skip " << skipA << " / " << skipB << ")" << std::endl;
     float maxDiff = 0.0f;
     int worstChannel = 0, worstSample = 0, firstBad = -1, badCount = 0;
+    double sumSqA = 0.0, sumSqDiff = 0.0;
 
     for (int ch = 0; ch < channels; ++ch)
     {
@@ -110,6 +118,8 @@ int main (int argc, char* argv[])
         for (int i = 0; i < samples; ++i)
         {
             const float d = std::abs (pa[i] - pb[i]);
+            sumSqA += (double) pa[i] * pa[i];
+            sumSqDiff += (double) d * d;
             if (d > maxDiff)
             {
                 maxDiff = d;
@@ -131,6 +141,24 @@ int main (int argc, char* argv[])
     if (rateA > 0)
         std::cout << " (" << juce::String (worstSample / rateA, 4) << " s)";
     std::cout << std::endl;
+
+    // How big the difference is overall, relative to the first file.
+    const auto rmsDb = [] (double sumSq, double count)
+    {
+        return count > 0 && sumSq > 0 ? 10.0 * std::log10 (sumSq / count) : -200.0;
+    };
+    const double count = (double) channels * samples;
+    std::cout << "rms: first file " << juce::String (rmsDb (sumSqA, count), 1) << " dB, difference "
+              << juce::String (rmsDb (sumSqDiff, count), 1) << " dB ("
+              << juce::String (rmsDb (sumSqDiff, count) - rmsDb (sumSqA, count), 1) << " dB relative)" << std::endl;
+
+    if (maxRelativeRms <= 0.0)
+    {
+        const double relative = rmsDb (sumSqDiff, count) - rmsDb (sumSqA, count);
+        const bool close = ok && relative <= maxRelativeRms;
+        std::cout << (close ? "CLOSE ENOUGH" : "TOO DIFFERENT") << " (limit " << maxRelativeRms << " dB relative)" << std::endl;
+        return close ? 0 : 1;
+    }
 
     if (badCount > 0)
     {

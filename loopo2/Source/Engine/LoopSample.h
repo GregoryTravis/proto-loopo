@@ -53,7 +53,8 @@ float normalizePeak (juce::AudioBuffer<float>& audio);
 
 // Reads any supported audio file, normalizes it (once, at first load),
 // encodes it to FLAC, and decodes it again.
-LoopLoadResult loadLoopFromFile (const juce::File& file);
+// `normalize` = false is for comparisons with v1 (which didn't normalize).
+LoopLoadResult loadLoopFromFile (const juce::File& file, bool normalize = true);
 
 // Rebuilds a loop from stored FLAC bytes (used when restoring state).
 LoopLoadResult loadLoopFromFlac (const juce::MemoryBlock& flac,

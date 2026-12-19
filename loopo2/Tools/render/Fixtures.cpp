@@ -163,6 +163,9 @@ bool writeFixtures (const juce::File& dir, juce::String& error)
                       { { 48, 3.0, 11.0 }, { 50, 4.5, 9.5 }, { 52, 9.0, 12.0 } }, error)
         // Bank tour: each of up to 32 loops (C2 upward) in turn, one per
         // beat, 3 beats long (so 3 overlap), through three tempo changes.
+        // The same tour at a steady 120 bpm (for comparisons with v1, which
+        // only follows the beat at a constant tempo).
+        && writeMidi (dir.getChildFile ("tour-steady.mid"), { { 0.0, 120.0 } }, tourNotes(), error)
         && writeMidi (dir.getChildFile ("tour.mid"), { { 0.0, 120.0 }, { 10.0, 96.0 }, { 21.0, 140.0 }, { 30.0, 110.0 } },
                       tourNotes(), error);
 }

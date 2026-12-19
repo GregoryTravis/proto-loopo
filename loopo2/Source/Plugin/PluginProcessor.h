@@ -24,6 +24,9 @@ class Loopo2Processor : public juce::AudioProcessor,
 {
 public:
     static constexpr const char* kGlobalSpeedParamId = "globalSpeed";
+    // Advanced: linear instead of cubic interpolation (v1 was linear). Saved
+    // with the state; not automatable.
+    static constexpr const char* kLinearInterpolationParamId = "linearInterpolation";
     static constexpr const char* kPresetExtension = ".loopo2";
     static constexpr int kDefaultFirstNote = 48;   // where a folder starts (same as v1)
 
@@ -103,6 +106,7 @@ private:
 
     juce::AudioProcessorValueTreeState parameters;
     std::atomic<float>* globalSpeedParam = nullptr;
+    std::atomic<float>* linearInterpolationParam = nullptr;
 
     // Model (non-audio threads)
     mutable std::mutex modelLock;

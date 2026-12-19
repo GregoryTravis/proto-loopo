@@ -57,6 +57,19 @@ Rendering:
                          so it needn't be installed.
   --verbose              print what the processor reports (buses, state size)
   --require-audio        fail (exit 3) if every output bus is silent
+
+Comparing with Loopo v1 (SamplerPlugin):
+  --v1-bank DIR          give a hosted v1 plugin (--plugin PATH) its state:
+                         a bank folder, as v1 saves it. Ignores --loop etc.
+  --no-normalize         load loops as they are (v1 didn't normalize)
+  --interp linear|cubic  the plugin's Advanced > Linear interpolation
+                         setting (saved in the state; default cubic). v1
+                         was linear.
+  --midi-at-block-start  deliver each MIDI event at the start of its block
+  --midi-one-block-early ... and one block early. v1 applies MIDI after
+                         rendering a block, so an event takes effect at the
+                         next block; this makes v1 start notes where v2
+                         (with --midi-at-block-start) does
   --snapshot-ui FILE     draw the plugin window (with this state) to a PNG;
                          --out is then optional
   --ui-size WxH          window size for --snapshot-ui (default 720x620)
@@ -211,6 +224,9 @@ int main (int argc, char* argv[])
     int block = 512, buses = 1, bits = 32;
     bool stopped = false;
     bool verbose = false, requireAudio = false;
+    bool normalize = true, midiAtBlockStart = false, midiOneBlockEarly = false;
+    int linearInterp = -1;   // -1: leave the state's setting
+    juce::File v1Bank;
     juce::File snapshotFile;
     int uiWidth = 720, uiHeight = 620;
 
@@ -249,6 +265,17 @@ int main (int argc, char* argv[])
         else if (a == "--stopped")      stopped = true;
         else if (a == "--verbose")      verbose = true;
         else if (a == "--require-audio") requireAudio = true;
+        else if (a == "--no-normalize") normalize = false;
+        else if (a == "--interp")
+        {
+            const auto v = next();
+            if (v == "linear") linearInterp = 1;
+            else if (v == "cubic") linearInterp = 0;
+            else return fail ("--interp wants linear or cubic");
+        }
+        else if (a == "--midi-at-block-start") midiAtBlockStart = true;
+        else if (a == "--midi-one-block-early") midiOneBlockEarly = true;
+        else if (a == "--v1-bank")      v1Bank = cwd.getChildFile (next());
         else if (a == "--snapshot-ui")  snapshotFile = cwd.getChildFile (next());
         else if (a == "--ui-size")
         {
@@ -337,13 +364,16 @@ int main (int argc, char* argv[])
 
     for (const auto& [note, file] : loopFiles)
     {
-        auto result = loadLoopFromFile (file);
+        auto result = loadLoopFromFile (file, normalize);
         if (result.sample == nullptr)
             return fail (result.error);
         builder.setLoop (note, result.sample);
     }
     for (const auto& [note, bus] : routes)   builder.setLoopOutput (note, bus);
     for (const auto& [note, s] : speeds)     builder.setLoopSpeed (note, s);
+    if (linearInterp >= 0)
+        builder.getParameters().getParameter (Loopo2Processor::kLinearInterpolationParamId)
+            ->setValueNotifyingHost (linearInterp == 1 ? 1.0f : 0.0f);
     if (globalSpeedIndex >= 0)
     {
         auto* p = builder.getParameters().getParameter (Loopo2Processor::kGlobalSpeedParamId);
@@ -352,6 +382,17 @@ int main (int argc, char* argv[])
 
     juce::MemoryBlock stateBlob;
     builder.getStateInformation (stateBlob);
+
+    if (v1Bank != juce::File())
+    {
+        // v1's state: its parameter tree, as JUCE's copyXmlToBinary.
+        if (pluginPath.isEmpty())
+            return fail ("--v1-bank needs --plugin (the v1 component)");
+        juce::XmlElement xml ("PLUGIN_PARAMS2");
+        xml.setAttribute ("loopBankPathParam", v1Bank.getFullPathName());
+        stateBlob.reset();
+        juce::AudioProcessor::copyXmlToBinary (xml, stateBlob);
+    }
 
     if (saveStateFile != juce::File())
         if (! saveStateFile.replaceWithData (stateBlob.getData(), stateBlob.getSize()))
@@ -447,6 +488,38 @@ int main (int argc, char* argv[])
     }
     std::stable_sort (timed.begin(), timed.end(), [] (const auto& a, const auto& b) { return a.sample < b.sample; });
 
+    // Blocks: `block` samples, split where the tempo changes, so each block
+    // has one tempo and the result doesn't depend on where the block grid
+    // falls. (Hosts report one tempo per block; this is the sample-accurate
+    // case.)
+    std::vector<int> tempoChangeSamples;
+    for (auto secs : timeline.getTempoChangeSeconds())
+    {
+        const auto s = (juce::int64) std::llround ((secs - startSeconds) * sampleRate);
+        if (s > 0 && s < totalSamples)
+            tempoChangeSamples.push_back ((int) s);
+    }
+    std::vector<int> blockStarts;
+    for (int pos = 0, len = 0; pos < totalSamples; pos += len)
+    {
+        len = juce::jmin (block, totalSamples - pos);
+        for (int change : tempoChangeSamples)
+            if (change > pos && change < pos + len)
+                len = change - pos;
+        blockStarts.push_back (pos);
+    }
+
+    if (midiAtBlockStart || midiOneBlockEarly)
+    {
+        for (auto& e : timed)
+        {
+            auto b = (int) (std::upper_bound (blockStarts.begin(), blockStarts.end(), e.sample) - blockStarts.begin()) - 1;
+            if (midiOneBlockEarly)
+                b = juce::jmax (0, b - 1);
+            e.sample = blockStarts[(size_t) juce::jmax (0, b)];
+        }
+    }
+
     // ---- render
     const int procChannels = proc->getTotalNumOutputChannels();
     const int outChannels = juce::jmin (buses * 2, procChannels);
@@ -456,23 +529,10 @@ int main (int argc, char* argv[])
     juce::MidiBuffer midi;
     size_t nextEvent = 0;
 
-    // Blocks are split where the tempo changes, so each block has one tempo
-    // and the result doesn't depend on where the block grid falls. (Hosts
-    // report one tempo per block; this is the sample-accurate case.)
-    std::vector<int> tempoChangeSamples;
-    for (auto secs : timeline.getTempoChangeSeconds())
+    for (size_t bi = 0; bi < blockStarts.size(); ++bi)
     {
-        const auto s = (juce::int64) std::llround ((secs - startSeconds) * sampleRate);
-        if (s > 0 && s < totalSamples)
-            tempoChangeSamples.push_back ((int) s);
-    }
-
-    for (int pos = 0, len = 0; pos < totalSamples; pos += len)
-    {
-        len = juce::jmin (block, totalSamples - pos);
-        for (int change : tempoChangeSamples)
-            if (change > pos && change < pos + len)
-                len = change - pos;
+        const int pos = blockStarts[bi];
+        const int len = (bi + 1 < blockStarts.size() ? blockStarts[bi + 1] : totalSamples) - pos;
         juce::AudioBuffer<float> view (work.getArrayOfWritePointers(), work.getNumChannels(), len);
         view.clear();
 
