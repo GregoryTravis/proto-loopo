@@ -45,6 +45,14 @@ void LoopEngine::reset()
     publishSounding();
 }
 
+int LoopEngine::getNumSounding() const noexcept
+{
+    int n = 0;
+    for (const auto& v : voices)
+        n += (v.held || v.gain > 0.0f) ? 1 : 0;
+    return n;
+}
+
 bool LoopEngine::isNoteSounding (int note) const noexcept
 {
     return juce::isPositiveAndBelow (note, kNumNotes)

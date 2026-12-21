@@ -21,7 +21,8 @@ if(_loopo2_arm_host STREQUAL "1")
     endforeach()
 endif()
 
-project(Loopo2 VERSION 0.1.0 LANGUAGES C CXX)
+# Raise this whenever the outputs or parameters change, so hosts re-read them.
+project(Loopo2 VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,7 +65,8 @@ set(LOOPO2_CORE_SOURCES
     Source/Engine/LoopEngine.cpp
     Source/Engine/TransportTracker.cpp
     Source/Plugin/PluginState.cpp
-    Source/Plugin/PluginProcessor.cpp)
+    Source/Plugin/PluginProcessor.cpp
+    Source/Plugin/Diagnostics.cpp)
 
 set(LOOPO2_UI_SOURCES
     Source/UI/PluginEditor.cpp
@@ -154,6 +156,7 @@ loopo2_console_app(loopo2-tests
     Tests/StateTests.cpp
     Tests/ProcessorTests.cpp
     Tests/EditTests.cpp
+    Tests/DiagnosticsTests.cpp
     Tools/render/MidiTimeline.cpp
     Tests/TimelineTests.cpp)
 

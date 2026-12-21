@@ -111,6 +111,9 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> linearInterpolationAttachment;
     juce::Label outputsReadout;   // which outputs the host gives us (diagnostic)
     juce::Label loadReadout;      // audio load etc. (diagnostic)
+    juce::ToggleButton logButton { "Log to /tmp/loopo2-logs" };   // Diagnostics.h
+    juce::Label logFileLabel;
+    void updateLogControls();
     int loadReadoutTicks = 0;
     void updateOutputsReadout();
 

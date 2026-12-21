@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Diagnostics.h"
 #include "Engine/LoopEngine.h"
 #include "Engine/SlotEdits.h"
 #include "Plugin/PluginState.h"
@@ -75,6 +76,12 @@ public:
 
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
+    void updateTrackProperties (const TrackProperties&) override;
+    void processorLayoutsChanged() override;
+
+    // Glitch diagnostics: per-block history, written to a file on request
+    // (editor: Advanced > Log). See Diagnostics.h.
+    DiagnosticLog& getDiagnostics() noexcept                  { return diagnostics; }
 
     //==========================================================================
     // Loop slots. Safe from any non-audio thread. Each call that changes
@@ -223,6 +230,7 @@ private:
     std::atomic<int> lastBlockSize { 0 };
     std::atomic<int> positionJumps { 0 };
     std::atomic<int> stalePositions { 0 };
+    DiagnosticLog diagnostics;
     double currentSampleRate = 44100.0;          // audio thread (set in prepareToPlay)
     bool wasPlaying = false;                     // audio thread
     double expectedPpq = 0.0;                    // audio thread

@@ -44,6 +44,9 @@ Loopo2Processor::Loopo2Processor()
     editCountParam = parameters.getParameter (kEditCountParamId);
     parameters.getParameter (kGlobalSpeedParamId)->addListener (&gestureRecorder);
     parameters.getParameter (kLinearInterpolationParamId)->addListener (&gestureRecorder);
+    diagnostics.setInstanceDescription (getName() + ", "
+                                        + juce::AudioProcessor::getWrapperTypeDescription (wrapperType));
+    diagnostics.addEvent ("created");
     std::lock_guard<std::mutex> lock (modelLock);
     publishTable();
 }
@@ -111,6 +114,28 @@ void Loopo2Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
     currentSampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
     loadMeasurer.reset (currentSampleRate, juce::jmax (1, samplesPerBlock));
     wasPlaying = false;
+    diagnostics.setSampleRate (currentSampleRate);
+    diagnostics.addEvent ("prepareToPlay: " + juce::String (sampleRate, 0) + " Hz, max block "
+                          + juce::String (samplesPerBlock) + ", " + juce::String (getTotalNumOutputChannels())
+                          + " output channels" + (isNonRealtime() ? ", offline" : ""));
+}
+
+void Loopo2Processor::updateTrackProperties (const TrackProperties& properties)
+{
+    diagnostics.setTrackName (properties.name.value_or (juce::String()));
+}
+
+void Loopo2Processor::processorLayoutsChanged()
+{
+    diagnostics.addEvent ("bus layout: " + juce::String (getTotalNumOutputChannels()) + " output channels; "
+                          + describeOutputs ([this]
+                            {
+                                juce::uint32 m = 0;
+                                for (int bus = 0; bus < juce::jmin (kNumOutputBuses, getBusCount (false)); ++bus)
+                                    if (auto* b = getBus (false, bus); b != nullptr && b->isEnabled())
+                                        m |= 1u << bus;
+                                return m;
+                            }()));
 }
 
 Loopo2Processor::AudioStats Loopo2Processor::takeAudioStats()
@@ -127,6 +152,7 @@ Loopo2Processor::AudioStats Loopo2Processor::takeAudioStats()
 
 void Loopo2Processor::releaseResources()
 {
+    diagnostics.addEvent ("releaseResources");
     collectGarbage();
 }
 
@@ -157,6 +183,9 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
 
     // Notes clicked on the editor's keys.
     keyboardState.processNextMidiBuffer (midi, 0, numSamples, true);
+    const int midiEvents = midi.getNumEvents();
+    const int staleBefore = engine.getTransport().getStalePositionCount();
+    bool jumped = false;
 
     TransportInfo transport;
     if (auto* playHead = getPlayHead())
@@ -175,7 +204,10 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     if (transport.isPlaying && transport.ppqPosition.has_value())
     {
         if (wasPlaying && std::abs (*transport.ppqPosition - expectedPpq) > 0.01)
+        {
             positionJumps.fetch_add (1, std::memory_order_relaxed);
+            jumped = true;
+        }
         const double bpmNow = transport.bpm.value_or (120.0);
         expectedPpq = *transport.ppqPosition + (double) numSamples * bpmNow / 60.0 / currentSampleRate;
         wasPlaying = true;
@@ -212,12 +244,36 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     midi.clear();
 
     lastBlockSize.store (numSamples, std::memory_order_relaxed);
+    double seconds = 0.0;
     if (numSamples > 0)
     {
-        const double seconds = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - startTicks);
+        seconds = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - startTicks);
         const auto load = (float) (seconds * currentSampleRate / (double) numSamples);
         auto prev = peakLoad.load (std::memory_order_relaxed);
         while (load > prev && ! peakLoad.compare_exchange_weak (prev, load, std::memory_order_relaxed)) {}
+    }
+
+    if constexpr (kDiagnosticsCompiledIn)
+    {
+        DiagnosticLog::Block rec;
+        rec.startTicks = startTicks;
+        rec.durationMicros = (float) (seconds * 1.0e6);
+        rec.numSamples = numSamples;
+        rec.thread = DiagnosticLog::currentThreadTag();
+        rec.ppq = transport.ppqPosition.value_or (0.0);
+        rec.timeInSamples = transport.timeInSamples.value_or (0);
+        rec.bpm = (float) transport.bpm.value_or (0.0);
+        float peak = 0.0f;
+        for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+            peak = juce::jmax (peak, buffer.getMagnitude (ch, 0, numSamples));
+        rec.peak = peak;
+        rec.midiEvents = (std::uint16_t) juce::jlimit (0, 65535, midiEvents);
+        rec.notesSounding = (std::uint16_t) engine.getNumSounding();
+        rec.flags = (std::uint8_t) ((transport.isPlaying ? DiagnosticLog::playing : 0)
+                                    | (transport.ppqPosition.has_value() ? DiagnosticLog::hasPpq : 0)
+                                    | (engine.getTransport().getStalePositionCount() != staleBefore ? DiagnosticLog::stale : 0)
+                                    | (jumped ? DiagnosticLog::jump : 0));
+        diagnostics.recordBlock (rec);
     }
 }
 
@@ -231,6 +287,10 @@ void Loopo2Processor::publishTable()
 {
     auto* table = new LoopTable();
     table->slots = slots;
+    int numLoops = 0;
+    for (const auto& s : slots)
+        numLoops += s.sample != nullptr ? 1 : 0;
+    diagnostics.addEvent ("loops changed: " + juce::String (numLoops) + " loops");
 
     // A table that was published but never picked up is ours to delete: the
     // audio thread can only obtain tables through this exchange.
@@ -711,6 +771,7 @@ void Loopo2Processor::waitForLoads()
 //==============================================================================
 void Loopo2Processor::getStateInformation (juce::MemoryBlock& destData)
 {
+    const auto t0 = juce::Time::getHighResolutionTicks();
     state::Snapshot snap;
     snap.params = parameters.copyState();
     // The edit counter is only a signal to the host; don't save it, so a
@@ -737,6 +798,9 @@ void Loopo2Processor::getStateInformation (juce::MemoryBlock& destData)
         }
     }
     destData = state::serialize (snap);
+    diagnostics.addEvent ("getStateInformation (host saving): " + juce::String ((double) destData.getSize() / 1048576.0, 1)
+                          + " MB, " + juce::String (1000.0 * juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0), 1)
+                          + " ms");
 }
 
 std::optional<Loopo2Processor::DecodedState> Loopo2Processor::decodeState (const void* data, size_t size,
@@ -799,6 +863,13 @@ void Loopo2Processor::reportDecoded (const DecodedState& decoded)
 
 void Loopo2Processor::setStateInformation (const void* data, int sizeInBytes)
 {
+    const auto t0 = juce::Time::getHighResolutionTicks();
+    const juce::ScopeGuard logIt { [&]
+    {
+        diagnostics.addEvent ("setStateInformation (host restoring): " + juce::String ((double) sizeInBytes / 1048576.0, 1)
+                              + " MB, " + juce::String (1000.0 * juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0), 1)
+                              + " ms; " + getStatus());
+    } };
     juce::String error;
     const auto decoded = decodeState (data, (size_t) juce::jmax (0, sizeInBytes), error);
     if (! decoded.has_value())

@@ -70,6 +70,19 @@ Loopo2Editor::Loopo2Editor (Loopo2Processor& p)
                             "ended (cycle and locates do this; random jumps would be suspicious).");
     addChildComponent (loadReadout);
 
+    logButton.setTooltip ("Write this instance's diagnostic log: the last minute or so of audio blocks "
+                          "(kept in memory all the time), then everything from now on, until you turn it off. "
+                          "Turn it on right after a glitch. Logs older than 2 days are deleted.");
+    logButton.onClick = [this]
+    {
+        if (! loopo.getDiagnostics().setLogging (logButton.getToggleState()))
+            logFileLabel.setText ("Couldn't create a log file in /tmp/loopo2-logs", juce::dontSendNotification);
+        updateLogControls();
+    };
+    addChildComponent (logButton);
+    logFileLabel.setColour (juce::Label::textColourId, juce::Colours::lightgrey);
+    addChildComponent (logFileLabel);
+
     // High notes at the top, like a piano roll.
     rows.resize (kNumNotes);
     for (int note = kNumNotes - 1; note >= 0; --note)
@@ -128,7 +141,10 @@ void Loopo2Editor::resized()
 
     if (advancedButton.getToggleState())
     {
-        linearInterpolation.setBounds (r.removeFromTop (26).removeFromLeft (360));
+        auto firstRow = r.removeFromTop (26);
+        linearInterpolation.setBounds (firstRow.removeFromLeft (360));
+        logButton.setBounds (firstRow.removeFromLeft (190));
+        logFileLabel.setBounds (firstRow);
         outputsReadout.setBounds (r.removeFromTop (22));
         loadReadout.setBounds (r.removeFromTop (22));
     }
@@ -155,11 +171,31 @@ void Loopo2Editor::resized()
     }
 }
 
+void Loopo2Editor::updateLogControls()
+{
+    auto& diag = loopo.getDiagnostics();
+    logButton.setToggleState (diag.isLogging(), juce::dontSendNotification);
+    if (diag.isLogging())
+    {
+        logFileLabel.setText (diag.getLogFile().getFileName(), juce::dontSendNotification);
+        logFileLabel.setTooltip (diag.getLogFile().getFullPathName());
+    }
+    else if (! logFileLabel.getText().startsWith ("Couldn't"))
+    {
+        logFileLabel.setText (diag.getLogFile() == juce::File() ? juce::String()
+                                                                : "last: " + diag.getLogFile().getFileName(),
+                              juce::dontSendNotification);
+    }
+}
+
 void Loopo2Editor::updateAdvancedVisibility()
 {
     linearInterpolation.setVisible (advancedButton.getToggleState());
     outputsReadout.setVisible (advancedButton.getToggleState());
     loadReadout.setVisible (advancedButton.getToggleState());
+    logButton.setVisible (kDiagnosticsCompiledIn && advancedButton.getToggleState());
+    logFileLabel.setVisible (kDiagnosticsCompiledIn && advancedButton.getToggleState());
+    updateLogControls();
     loadReadoutTicks = 1000;   // update on the next timer tick
     if (loadReadout.getText().isEmpty())
         loadReadout.setText ("Audio load: no audio processed yet", juce::dontSendNotification);

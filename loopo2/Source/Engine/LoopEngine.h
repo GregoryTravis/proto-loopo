@@ -46,6 +46,7 @@ public:
 
     // For the GUI: is this note currently audible (held or releasing)?
     bool isNoteSounding (int note) const noexcept;
+    int getNumSounding() const noexcept;   // audio thread
 
     // Where in its source a loop is at `beat`, as a fraction 0 <= p < 1.
     // Exposed for tests. Handles negative beats.
