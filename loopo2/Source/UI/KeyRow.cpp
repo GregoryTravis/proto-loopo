@@ -17,6 +17,7 @@ KeyRow::KeyRow (Loopo2Processor& p, RowHost& h, int n)
 {
     nameLabel.setInterceptsMouseClicks (false, false);   // the row handles drags
     nameLabel.setMinimumHorizontalScale (0.6f);
+    nameLabel.setJustificationType (juce::Justification::centredRight);
     addAndMakeVisible (nameLabel);
 
     replaceButton.setTooltip ("Choose an audio file for this note");
@@ -53,6 +54,8 @@ void KeyRow::refreshFromModel()
     hasLoop = slot.sample != nullptr;
 
     nameLabel.setText (hasLoop ? slot.sample->name : juce::String(), juce::dontSendNotification);
+    overview = hasLoop ? slot.sample->overview : std::vector<float>();
+    layoutNameArea();
     nameLabel.setTooltip (hasLoop ? slot.sample->originalPath : juce::String());
     outputBox.setSelectedId (slot.outputBus + 1, juce::dontSendNotification);
     speedBox.setSelectedId (slot.speedIndex + 1, juce::dontSendNotification);
@@ -138,11 +141,38 @@ void KeyRow::paint (juce::Graphics& g)
     g.setColour (note % 12 == 0 ? juce::Colour (0xff6b7079) : juce::Colour (0xff3a3e45));
     g.drawHorizontalLine (getHeight() - 1, 0.0f, (float) getWidth());
 
+    if (hasLoop && ! overview.empty() && ! waveArea.isEmpty())
+    {
+        // Peaks as a mirrored bar graph, one column per pixel. While the
+        // note sounds it grows to the full row height and brightens (as v1's
+        // thumbnail did), a visual cue for what's playing.
+        // Also a few pixels wider while sounding, for a throb (v1's thumbnail
+        // grew in both directions).
+        const auto area = waveArea.toFloat().reduced (sounding ? 0.0f : 3.0f, 3.0f);
+        const float mid = area.getCentreY(), half = area.getHeight() * 0.5f * (sounding ? 1.0f : 0.55f);
+        float overall = 0.0f;
+        for (auto p : overview)
+            overall = juce::jmax (overall, p);
+        const float scale = overall > 0.0f ? 1.0f / overall : 0.0f;
+        g.setColour (sounding ? juce::Colour (0xffb8dcff) : juce::Colour (0xff7fb2e5).withAlpha (0.8f));
+        const int width = (int) area.getWidth();
+        for (int x = 0; x < width; ++x)
+        {
+            const auto i0 = (size_t) ((size_t) x * overview.size() / (size_t) width);
+            const auto i1 = juce::jmax (i0 + 1, (size_t) ((size_t) (x + 1) * overview.size() / (size_t) width));
+            float peak = 0.0f;
+            for (auto i = i0; i < i1 && i < overview.size(); ++i)
+                peak = juce::jmax (peak, overview[i]);
+            const float h = juce::jlimit (0.5f, half, peak * scale * half);
+            g.fillRect (area.getX() + (float) x, mid - h, 1.0f, 2.0f * h);
+        }
+    }
+
     if (! hasLoop)
     {
         g.setColour (juce::Colours::grey.withAlpha (0.5f));
         g.setFont (juce::FontOptions (12.0f));
-        g.drawText ("drop a file", nameLabel.getBounds().reduced (4, 0), juce::Justification::centredLeft);
+        g.drawText ("drop a file", nameArea.reduced (4, 0), juce::Justification::centredLeft);
     }
 }
 
@@ -159,7 +189,22 @@ void KeyRow::resized()
     r.removeFromRight (2);
     replaceButton.setBounds (r.removeFromRight (78));
     r.removeFromRight (4);
-    nameLabel.setBounds (r);
+    nameArea = r;
+    layoutNameArea();
+}
+
+// The waveform starts at the left of the name area and runs right up to the
+// loop's name, which sits at the right end.
+void KeyRow::layoutNameArea()
+{
+    auto r = nameArea;
+    const auto font = nameLabel.getFont();
+    const int textWidth = juce::jmin (r.getWidth() * 2 / 3,
+                                      (int) std::ceil (juce::GlyphArrangement::getStringWidth (font, nameLabel.getText())) + 12);
+    nameLabel.setBounds (r.removeFromRight (textWidth));
+    r.removeFromRight (6);
+    waveArea = r.getWidth() >= 24 ? r.withTrimmedLeft (4) : juce::Rectangle<int>();
+    repaint();
 }
 
 void KeyRow::mouseDown (const juce::MouseEvent& e)

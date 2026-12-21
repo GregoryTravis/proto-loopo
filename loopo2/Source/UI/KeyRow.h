@@ -75,6 +75,7 @@ public:
 
 private:
     void chooseFile();
+    void layoutNameArea();
 
     Loopo2Processor& processor;
     RowHost& host;
@@ -86,6 +87,8 @@ private:
     bool hasLoop = false;
 
     juce::Label nameLabel;
+    juce::Rectangle<int> nameArea, waveArea;
+    std::vector<float> overview;
     juce::TextButton replaceButton { "Replace..." };
     juce::TextButton clearButton { "x" };
     juce::ComboBox outputBox;

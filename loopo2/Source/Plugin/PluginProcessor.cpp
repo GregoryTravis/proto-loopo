@@ -19,13 +19,16 @@ juce::AudioProcessorValueTreeState::ParameterLayout Loopo2Processor::createParam
     layout.add (std::make_unique<juce::AudioParameterBool> (
         juce::ParameterID { kLinearInterpolationParamId, 1 }, "Linear Interpolation", false,
         juce::AudioParameterBoolAttributes().withAutomatable (false)));
+    layout.add (std::make_unique<juce::AudioParameterInt> (
+        juce::ParameterID { kEditCountParamId, 1 }, "Edit Count (internal)", 0, kEditCountWrap, 0,
+        juce::AudioParameterIntAttributes().withAutomatable (false)));
     return layout;
 }
 
 juce::AudioProcessor::BusesProperties Loopo2Processor::createBuses()
 {
     // Main stereo out plus 15 more stereo outs, off unless the host enables
-    // them (Logic: "Multi Output (16xStereo)").
+    // them (Logic: "Multi Output (15xStereo)").
     auto props = BusesProperties().withOutput ("Main", juce::AudioChannelSet::stereo(), true);
     for (int i = 2; i <= kNumOutputBuses; ++i)
         props = props.withOutput ("Out " + juce::String (i), juce::AudioChannelSet::stereo(), false);
@@ -38,12 +41,18 @@ Loopo2Processor::Loopo2Processor()
 {
     globalSpeedParam = parameters.getRawParameterValue (kGlobalSpeedParamId);
     linearInterpolationParam = parameters.getRawParameterValue (kLinearInterpolationParamId);
+    editCountParam = parameters.getParameter (kEditCountParamId);
+    parameters.getParameter (kGlobalSpeedParamId)->addListener (&gestureRecorder);
+    parameters.getParameter (kLinearInterpolationParamId)->addListener (&gestureRecorder);
     std::lock_guard<std::mutex> lock (modelLock);
     publishTable();
 }
 
 Loopo2Processor::~Loopo2Processor()
 {
+    parameters.getParameter (kGlobalSpeedParamId)->removeListener (&gestureRecorder);
+    parameters.getParameter (kLinearInterpolationParamId)->removeListener (&gestureRecorder);
+    cancelPendingUpdate();
     loader.removeAllJobs (true, 10000);
     delete pendingTable.exchange (nullptr);
     delete activeTable;
@@ -62,15 +71,20 @@ bool Loopo2Processor::isBusesLayoutSupported (const BusesLayout& layouts) const
     if (layouts.outputBuses.isEmpty())
         return false;
 
-    // Main is always stereo. (Accepting mono too made Logic offer Mono and
-    // "Multi Output (NxMono)" variants, which Loopo2 has no use for.)
-    if (layouts.outputBuses.getReference (0) != juce::AudioChannelSet::stereo())
+    // Every output is mono or stereo (a mono bus gets the loops mixed to
+    // mono); main can't be off. Logic offers its Mono and NxMono variants
+    // whatever we accept, and with stereo-only outputs a Mono track was silent.
+    auto monoOrStereo = [] (const juce::AudioChannelSet& set)
+    {
+        return set == juce::AudioChannelSet::mono() || set == juce::AudioChannelSet::stereo();
+    };
+    if (! monoOrStereo (layouts.outputBuses.getReference (0)))
         return false;
 
     for (int i = 1; i < layouts.outputBuses.size(); ++i)
     {
         const auto& bus = layouts.outputBuses.getReference (i);
-        if (! bus.isDisabled() && bus != juce::AudioChannelSet::stereo())
+        if (! bus.isDisabled() && ! monoOrStereo (bus))
             return false;
     }
     return true;
@@ -86,14 +100,29 @@ juce::String Loopo2Processor::describeOutputs (juce::uint32 mask)
     if (names.isEmpty())
         return "none";
     if (names.size() == kNumOutputBuses)
-        return "all 16 (Main, 3-4 ... 31-32)";
+        return "all " + juce::String (kNumOutputBuses) + " (Main, 3-4 ... " + outputBusName (kNumOutputBuses - 1) + ")";
     return names.joinIntoString (", ");
 }
 
-void Loopo2Processor::prepareToPlay (double sampleRate, int)
+void Loopo2Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     engine.prepare (sampleRate);
     keyboardState.reset();
+    currentSampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
+    loadMeasurer.reset (currentSampleRate, juce::jmax (1, samplesPerBlock));
+    wasPlaying = false;
+}
+
+Loopo2Processor::AudioStats Loopo2Processor::takeAudioStats()
+{
+    AudioStats s;
+    s.averageLoadPercent = loadMeasurer.getLoadAsPercentage();
+    s.peakLoadPercent = 100.0 * (double) peakLoad.exchange (0.0f, std::memory_order_relaxed);
+    s.overBudgetBlocks = loadMeasurer.getXRunCount();
+    s.lastBlockSize = lastBlockSize.load (std::memory_order_relaxed);
+    s.positionJumps = positionJumps.load (std::memory_order_relaxed);
+    s.stalePositions = stalePositions.load (std::memory_order_relaxed);
+    return s;
 }
 
 void Loopo2Processor::releaseResources()
@@ -105,6 +134,8 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
 {
     juce::ScopedNoDenormals noDenormals;
     const int numSamples = buffer.getNumSamples();
+    const auto startTicks = juce::Time::getHighResolutionTicks();
+    juce::AudioProcessLoadMeasurer::ScopedTimer loadTimer (loadMeasurer, numSamples);
 
     for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
         buffer.clear (ch, 0, numSamples);
@@ -139,6 +170,21 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         }
     }
 
+    // Diagnostics: did the host's position jump (not where the last block
+    // ended)? Normal for cycle/loop and locates; otherwise suspicious.
+    if (transport.isPlaying && transport.ppqPosition.has_value())
+    {
+        if (wasPlaying && std::abs (*transport.ppqPosition - expectedPpq) > 0.01)
+            positionJumps.fetch_add (1, std::memory_order_relaxed);
+        const double bpmNow = transport.bpm.value_or (120.0);
+        expectedPpq = *transport.ppqPosition + (double) numSamples * bpmNow / 60.0 / currentSampleRate;
+        wasPlaying = true;
+    }
+    else
+    {
+        wasPlaying = false;
+    }
+
     LoopEngine::Outputs outputs;
     juce::uint32 mask = 0;
     for (int bus = 0; bus < juce::jmin (kNumOutputBuses, getBusCount (false)); ++bus)
@@ -161,8 +207,18 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     const double globalSpeed = speedForIndex ((int) std::lround (globalSpeedParam->load()));
     engine.setLinearInterpolation (linearInterpolationParam->load() >= 0.5f);
     engine.process (activeTable, transport, globalSpeed, midi, outputs, numSamples);
+    stalePositions.store (engine.getTransport().getStalePositionCount(), std::memory_order_relaxed);
 
     midi.clear();
+
+    lastBlockSize.store (numSamples, std::memory_order_relaxed);
+    if (numSamples > 0)
+    {
+        const double seconds = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - startTicks);
+        const auto load = (float) (seconds * currentSampleRate / (double) numSamples);
+        auto prev = peakLoad.load (std::memory_order_relaxed);
+        while (load > prev && ! peakLoad.compare_exchange_weak (prev, load, std::memory_order_relaxed)) {}
+    }
 }
 
 juce::AudioProcessorEditor* Loopo2Processor::createEditor()
@@ -205,7 +261,7 @@ SlotArray Loopo2Processor::getSlots() const
     return slots;
 }
 
-void Loopo2Processor::replaceSlots (const SlotArray& newSlots)
+void Loopo2Processor::replaceSlots (const SlotArray& newSlots, bool fromUserEdit)
 {
     {
         std::lock_guard<std::mutex> lock (modelLock);
@@ -213,6 +269,94 @@ void Loopo2Processor::replaceSlots (const SlotArray& newSlots)
         publishTable();
     }
     sendChangeMessage();
+    if (fromUserEdit)
+        notifyHostStateChanged();
+}
+
+void Loopo2Processor::notifyHostStateChanged()
+{
+    // Loops aren't parameters, so without this the host doesn't know the
+    // project changed (Logic didn't ask to save after a remap). JUCE's AU
+    // wrapper turns it into a ClassInfo change notification (async if not
+    // on the message thread); VST3 into setDirty.
+    updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true));
+
+    // Logic ignores that notice, so also change a hidden parameter, which it
+    // does notice. Hosts get parameter changes from the message thread.
+    if (juce::MessageManager::existsAndIsCurrentThread())
+        bumpEditCount();
+    else
+        triggerAsyncUpdate();
+}
+
+void Loopo2Processor::handleAsyncUpdate()
+{
+    bumpEditCount();
+}
+
+void Loopo2Processor::bumpEditCount()
+{
+    const int next = ((int) std::lround (editCountParam->convertFrom0to1 (editCountParam->getValue())) + 1) % (kEditCountWrap + 1);
+    editCountParam->beginChangeGesture();
+    editCountParam->setValueNotifyingHost (editCountParam->convertTo0to1 ((float) next));
+    editCountParam->endChangeGesture();
+}
+
+//==============================================================================
+class Loopo2Processor::ParameterAction : public juce::UndoableAction
+{
+public:
+    ParameterAction (Loopo2Processor& p, juce::AudioProcessorParameter& param, float from, float to)
+        : processor (p), parameter (param), before (from), after (to) {}
+
+    bool perform() override        { apply (after); return true; }
+    bool undo() override           { apply (before); return true; }
+    int getSizeInUnits() override  { return 1; }
+
+private:
+    void apply (float value)
+    {
+        if (juce::exactlyEqual (parameter.getValue(), value))
+            return;
+        processor.applyingParameterUndo = true;
+        parameter.beginChangeGesture();
+        parameter.setValueNotifyingHost (value);
+        parameter.endChangeGesture();
+        processor.applyingParameterUndo = false;
+    }
+
+    Loopo2Processor& processor;
+    juce::AudioProcessorParameter& parameter;
+    float before, after;
+};
+
+void Loopo2Processor::GestureRecorder::parameterGestureChanged (int parameterIndex, bool starting)
+{
+    if (owner.applyingParameterUndo)
+        return;
+    auto* param = owner.getParameters().getParameter (
+        juce::String (parameterIndex == owner.getParameters().getParameter (kGlobalSpeedParamId)->getParameterIndex()
+                          ? kGlobalSpeedParamId : kLinearInterpolationParamId));
+    if (param == nullptr)
+        return;
+
+    if (starting)
+    {
+        valueAtGestureStart[parameterIndex] = param->getValue();
+        return;
+    }
+
+    const auto it = valueAtGestureStart.find (parameterIndex);
+    if (it == valueAtGestureStart.end())
+        return;
+    const float from = it->second, to = param->getValue();
+    valueAtGestureStart.erase (it);
+    if (juce::exactlyEqual (from, to))
+        return;
+
+    std::lock_guard<std::recursive_mutex> lock (owner.undoLock);
+    owner.undoManager.beginNewTransaction (param->getName (64) + " " + param->getCurrentValueAsText());
+    owner.undoManager.perform (new ParameterAction (owner, *param, from, to));   // already applied: no-op
 }
 
 // One undo step: the whole slot array before and after. Slots are cheap to
@@ -226,12 +370,23 @@ void Loopo2Processor::replaceSlots (const SlotArray& newSlots)
 class Loopo2Processor::SlotsAction : public juce::UndoableAction
 {
 public:
-    SlotsAction (Loopo2Processor& p, SlotArray b, SlotArray a)
-        : processor (p), before (std::move (b)), after (std::move (a)),
+    SlotsAction (Loopo2Processor& p, SlotArray b, SlotArray a, OptionalHint h)
+        : processor (p), before (std::move (b)), after (std::move (a)), hint (std::move (h)),
           units (1 + (int) (uniqueAudioBytes (before, after) / (1024 * 1024))) {}
 
-    bool perform() override        { processor.replaceSlots (after); return true; }
-    bool undo() override           { processor.replaceSlots (before); return true; }
+    bool perform() override
+    {
+        if (hint.has_value()) processor.setSelectionToRestore (hint->after);
+        processor.replaceSlots (after);
+        return true;
+    }
+
+    bool undo() override
+    {
+        if (hint.has_value()) processor.setSelectionToRestore (hint->before);
+        processor.replaceSlots (before);
+        return true;
+    }
     int getSizeInUnits() override  { return units; }
 
     // Audio in one array and not the other: what this step holds on to that
@@ -271,10 +426,24 @@ public:
 private:
     Loopo2Processor& processor;
     SlotArray before, after;
+    OptionalHint hint;
     const int units;
 };
 
-bool Loopo2Processor::editSlots (const juce::String& name, const std::function<void (SlotArray&)>& edit)
+void Loopo2Processor::setSelectionToRestore (const NoteSet& notes)
+{
+    std::lock_guard<std::mutex> lock (modelLock);
+    selectionToRestore = notes;
+}
+
+std::optional<NoteSet> Loopo2Processor::takeSelectionToRestore()
+{
+    std::lock_guard<std::mutex> lock (modelLock);
+    return std::exchange (selectionToRestore, std::nullopt);
+}
+
+bool Loopo2Processor::editSlots (const juce::String& name, const std::function<void (SlotArray&)>& edit,
+                                 OptionalHint hint)
 {
     std::lock_guard<std::recursive_mutex> lock (undoLock);
     const auto before = getSlots();
@@ -284,7 +453,7 @@ bool Loopo2Processor::editSlots (const juce::String& name, const std::function<v
         return false;
 
     undoManager.beginNewTransaction (name);
-    undoManager.perform (new SlotsAction (*this, before, after));
+    undoManager.perform (new SlotsAction (*this, before, after, std::move (hint)));
     return true;
 }
 
@@ -320,14 +489,14 @@ void Loopo2Processor::clearAllLoops()
     editSlots ("Clear all", [] (SlotArray& s) { for (auto& slot : s) slot = {}; });
 }
 
-void Loopo2Processor::clearNotes (const NoteSet& notes)
+void Loopo2Processor::clearNotes (const NoteSet& notes, OptionalHint hint)
 {
     editSlots ("Clear " + describeNotes (notes), [&] (SlotArray& s)
     {
         for (int n = 0; n < kNumNotes; ++n)
             if (notes.test ((size_t) n))
                 s[(size_t) n].sample = nullptr;
-    });
+    }, std::move (hint));
 }
 
 void Loopo2Processor::setLoopOutput (int note, int bus)
@@ -348,7 +517,7 @@ void Loopo2Processor::setLoopSpeed (int note, int speedIndex)
                [&] (SlotArray& s) { s[(size_t) note].speedIndex = speedIndex; });
 }
 
-void Loopo2Processor::setOutputForNotes (const NoteSet& notes, int bus)
+void Loopo2Processor::setOutputForNotes (const NoteSet& notes, int bus, OptionalHint hint)
 {
     bus = juce::jlimit (0, kNumOutputBuses - 1, bus);
     editSlots ("Output " + outputBusName (bus) + " for " + describeNotes (notes), [&] (SlotArray& s)
@@ -356,10 +525,10 @@ void Loopo2Processor::setOutputForNotes (const NoteSet& notes, int bus)
         for (int n = 0; n < kNumNotes; ++n)
             if (notes.test ((size_t) n) && s[(size_t) n].sample != nullptr)
                 s[(size_t) n].outputBus = bus;
-    });
+    }, std::move (hint));
 }
 
-void Loopo2Processor::setSpeedForNotes (const NoteSet& notes, int speedIndex)
+void Loopo2Processor::setSpeedForNotes (const NoteSet& notes, int speedIndex, OptionalHint hint)
 {
     speedIndex = juce::jlimit (0, kNumSpeeds - 1, speedIndex);
     editSlots (juce::String ("Speed ") + kSpeedNames[speedIndex] + " for " + describeNotes (notes), [&] (SlotArray& s)
@@ -367,20 +536,21 @@ void Loopo2Processor::setSpeedForNotes (const NoteSet& notes, int speedIndex)
         for (int n = 0; n < kNumNotes; ++n)
             if (notes.test ((size_t) n) && s[(size_t) n].sample != nullptr)
                 s[(size_t) n].speedIndex = speedIndex;
-    });
+    }, std::move (hint));
 }
 
-void Loopo2Processor::moveNotes (const NoteSet& notes, int delta, MoveMode mode)
+void Loopo2Processor::moveNotes (const NoteSet& notes, int delta, MoveMode mode, OptionalHint hint)
 {
     const auto verb = mode == MoveMode::copy ? "Copy " : mode == MoveMode::permute
                           ? (notes.count() == 1 ? "Swap " : "Shift ") : "Move ";
-    editSlots (verb + describeNotes (notes), [&] (SlotArray& s) { s = applyMove (s, notes, delta, mode); });
+    editSlots (verb + describeNotes (notes), [&] (SlotArray& s) { s = applyMove (s, notes, delta, mode); },
+               std::move (hint));
 }
 
-void Loopo2Processor::pasteNotesFrom (const SlotArray& source, const NoteSet& notes, int delta)
+void Loopo2Processor::pasteNotesFrom (const SlotArray& source, const NoteSet& notes, int delta, OptionalHint hint)
 {
     editSlots ("Copy " + describeNotes (notes) + " from another Loopo2",
-               [&] (SlotArray& s) { s = pasteSlots (s, source, notes, delta); });
+               [&] (SlotArray& s) { s = pasteSlots (s, source, notes, delta); }, std::move (hint));
 }
 
 bool Loopo2Processor::undo()
@@ -543,6 +713,11 @@ void Loopo2Processor::getStateInformation (juce::MemoryBlock& destData)
 {
     state::Snapshot snap;
     snap.params = parameters.copyState();
+    // The edit counter is only a signal to the host; don't save it, so a
+    // state saves to the same bytes however many edits came before.
+    for (auto child : snap.params)
+        if (child.getProperty ("id").toString() == kEditCountParamId)
+            child.setProperty ("value", 0, nullptr);
     {
         std::lock_guard<std::mutex> lock (modelLock);
         snap.presetName = presetName;
@@ -599,8 +774,18 @@ std::optional<Loopo2Processor::DecodedState> Loopo2Processor::decodeState (const
 
 void Loopo2Processor::applyDecodedParams (const DecodedState& decoded)
 {
-    if (decoded.params.isValid() && decoded.params.hasType (parameters.state.getType()))
-        parameters.replaceState (decoded.params);
+    if (! (decoded.params.isValid() && decoded.params.hasType (parameters.state.getType())))
+        return;
+
+    // The edit counter keeps its current value: restoring it would tell the
+    // host a parameter changed, and a project could look modified just by
+    // opening it.
+    auto params = decoded.params.createCopy();
+    const auto current = editCountParam->convertFrom0to1 (editCountParam->getValue());
+    for (auto child : params)
+        if (child.getProperty ("id").toString() == kEditCountParamId)
+            child.setProperty ("value", current, nullptr);
+    parameters.replaceState (params);
 }
 
 void Loopo2Processor::reportDecoded (const DecodedState& decoded)
@@ -629,7 +814,7 @@ void Loopo2Processor::setStateInformation (const void* data, int sizeInBytes)
         std::lock_guard<std::mutex> lock (modelLock);
         presetName = decoded->presetName;
     }
-    replaceSlots (decoded->slots);
+    replaceSlots (decoded->slots, false);
     clearUndoHistory();
     reportDecoded (*decoded);
 }
@@ -696,6 +881,7 @@ void Loopo2Processor::setPresetName (const juce::String& name)
         presetName = name;
     }
     sendChangeMessage();
+    notifyHostStateChanged();
 }
 
 juce::String Loopo2Processor::getStatus() const

@@ -1,4 +1,5 @@
 #include "PluginState.h"
+#include "../Engine/LoopTable.h"
 
 #include <set>
 
@@ -9,7 +10,6 @@ namespace
 {
     constexpr char kMagic[4] = { 'L', 'P', '2', 'S' };
     constexpr size_t kPrefixSize = 4 + 4 + 8;
-    constexpr int kNumOutputBuses = 16;
     constexpr int kNumSpeeds = 5;
     constexpr int kDefaultSpeedIndex = 2;
 

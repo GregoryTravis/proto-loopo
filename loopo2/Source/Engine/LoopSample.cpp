@@ -78,7 +78,25 @@ namespace
         sample->name = name;
         sample->originalPath = originalPath;
         sample->flacData = flacBytes;
+        computeOverview (*sample);
         return { sample, {} };
+    }
+}
+
+void computeOverview (LoopSample& sample)
+{
+    const int n = sample.audio.getNumSamples();
+    sample.overview.assign ((size_t) LoopSample::kOverviewPoints, 0.0f);
+    if (n <= 0)
+        return;
+    for (int i = 0; i < LoopSample::kOverviewPoints; ++i)
+    {
+        const int start = (int) ((juce::int64) n * i / LoopSample::kOverviewPoints);
+        const int end = juce::jmax (start + 1, (int) ((juce::int64) n * (i + 1) / LoopSample::kOverviewPoints));
+        float peak = 0.0f;
+        for (int ch = 0; ch < sample.audio.getNumChannels(); ++ch)
+            peak = juce::jmax (peak, sample.audio.getMagnitude (ch, start, juce::jmin (end, n) - start));
+        sample.overview[(size_t) i] = std::isfinite (peak) ? peak : 0.0f;
     }
 }
 

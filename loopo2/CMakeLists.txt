@@ -136,6 +136,7 @@ loopo2_console_app(loopo2-render
     Tools/render/MidiTimeline.cpp
     Tools/render/Fixtures.cpp
     Tools/render/HostedState.cpp
+    Tools/render/AllocCounter.cpp
     Tools/render/AuRegistration.cpp)
 
 # `--plugin au` / `--plugin vst3` mean this build's own bundles.
@@ -170,3 +171,24 @@ add_test(NAME make-fixtures COMMAND loopo2-render make-fixtures "${LOOPO2_FIXTUR
 set_tests_properties(make-fixtures PROPERTIES FIXTURES_SETUP loopo2_fixtures)
 
 include(Tests/GoldenCases.cmake)
+
+# The audio thread must never touch the heap: every note held, at a small
+# block size, with tempo changes; through the built-in processor, and through
+# the real AU (JUCE's AU wrapper would malloc every block at >= 32 channels,
+# which is why there are 15 stereo outputs, not 16).
+add_test(NAME no-alloc
+         COMMAND loopo2-render --loop C2=${LOOPO2_FIXTURES_DIR}/loop-a.wav
+                               --loop D2=${LOOPO2_FIXTURES_DIR}/loop-b.wav
+                               --loop E2=${LOOPO2_FIXTURES_DIR}/loop-c.wav
+                               --route D2=3-4 --speed E2=4x
+                               --midi ${LOOPO2_FIXTURES_DIR}/tempo-change.mid
+                               --hold-all --block 32 --bench --require-no-alloc)
+set_tests_properties(no-alloc PROPERTIES FIXTURES_REQUIRED loopo2_fixtures)
+add_test(NAME no-alloc-au
+         COMMAND loopo2-render --plugin au
+                               --loop C2=${LOOPO2_FIXTURES_DIR}/loop-a.wav
+                               --loop D2=${LOOPO2_FIXTURES_DIR}/loop-b.wav
+                               --route D2=3-4
+                               --midi ${LOOPO2_FIXTURES_DIR}/tempo-change.mid
+                               --hold-all --block 32 --bench --require-no-alloc)
+set_tests_properties(no-alloc-au PROPERTIES FIXTURES_REQUIRED loopo2_fixtures)

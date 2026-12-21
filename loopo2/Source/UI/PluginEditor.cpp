@@ -49,6 +49,7 @@ Loopo2Editor::Loopo2Editor (Loopo2Processor& p)
     addAndMakeVisible (globalSpeed);
 
     advancedButton.setClickingTogglesState (true);
+    advancedButton.setToggleState (true, juce::dontSendNotification);   // shown by default
     advancedButton.setTooltip ("Show or hide advanced settings");
     advancedButton.onClick = [this] { updateAdvancedVisibility(); };
     addAndMakeVisible (advancedButton);
@@ -61,6 +62,13 @@ Loopo2Editor::Loopo2Editor (Loopo2Processor& p)
     outputsReadout.setTooltip ("What Logic actually gives the plugin, as seen while audio runs. "
                                "Logic doesn't tell plugins which aux channels exist.");
     addChildComponent (outputsReadout);
+    loadReadout.setColour (juce::Label::textColourId, juce::Colours::lightgrey);
+    loadReadout.setTooltip ("Loopo2's own share of the audio deadline: time spent in this plugin's audio "
+                            "callback / the block's duration (avg, and peak over the last second). "
+                            "'over budget' counts blocks where Loopo2 alone took longer than the block. "
+                            "Position jumps: times the host's position wasn't where the previous block "
+                            "ended (cycle and locates do this; random jumps would be suspicious).");
+    addChildComponent (loadReadout);
 
     // High notes at the top, like a piano roll.
     rows.resize (kNumNotes);
@@ -90,6 +98,7 @@ Loopo2Editor::Loopo2Editor (Loopo2Processor& p)
     loopo.addChangeListener (this);
     refreshAll();
     startTimerHz (30);
+    updateAdvancedVisibility();
 }
 
 Loopo2Editor::~Loopo2Editor()
@@ -121,6 +130,7 @@ void Loopo2Editor::resized()
     {
         linearInterpolation.setBounds (r.removeFromTop (26).removeFromLeft (360));
         outputsReadout.setBounds (r.removeFromTop (22));
+        loadReadout.setBounds (r.removeFromTop (22));
     }
 
     auto bottom = r.removeFromBottom (24);
@@ -149,6 +159,10 @@ void Loopo2Editor::updateAdvancedVisibility()
 {
     linearInterpolation.setVisible (advancedButton.getToggleState());
     outputsReadout.setVisible (advancedButton.getToggleState());
+    loadReadout.setVisible (advancedButton.getToggleState());
+    loadReadoutTicks = 1000;   // update on the next timer tick
+    if (loadReadout.getText().isEmpty())
+        loadReadout.setText ("Audio load: no audio processed yet", juce::dontSendNotification);
     updateOutputsReadout();
     resized();
 }
@@ -165,6 +179,17 @@ void Loopo2Editor::changeListenerCallback (juce::ChangeBroadcaster*)
 
 void Loopo2Editor::refreshAll()
 {
+    if (auto restored = loopo.takeSelectionToRestore())
+    {
+        selection.notes = *restored;
+        if (! selection.contains (selection.anchor))
+            selection.anchor = -1;
+        for (int n = 0; n < kNumNotes && selection.anchor < 0; ++n)
+            if (selection.notes.test ((size_t) n))
+                selection.anchor = n;
+        repaintRows();
+    }
+
     for (auto& row : rows)
         row->refreshFromModel();
 
@@ -291,13 +316,18 @@ void Loopo2Editor::dropFrom (Loopo2Editor& source, int targetNote, MoveMode mode
 {
     const auto notes = source.draggedNotes;
     const int delta = clampDelta (notes, targetNote - source.dragFromNote);
+    const auto landed = shiftNotes (notes, delta);
+    // Undo reselects what was dragged (here: the same notes for a move; for a
+    // drop from another window, what was selected here before); redo
+    // reselects where it landed.
+    const Loopo2Processor::SelectionHint hint { &source == this ? notes : selection.notes, landed };
 
     if (&source == this)
-        loopo.moveNotes (notes, delta, mode);
+        loopo.moveNotes (notes, delta, mode, hint);
     else
-        loopo.pasteNotesFrom (source.loopo.getSlots(), notes, delta);   // another instance: always a copy
+        loopo.pasteNotesFrom (source.loopo.getSlots(), notes, delta, hint);   // another instance: always a copy
 
-    selection.notes = shiftNotes (notes, delta);
+    selection.notes = landed;
     selection.anchor = juce::jlimit (0, kNumNotes - 1, targetNote);
     repaintRows();
     grabKeyboardFocus();
@@ -330,14 +360,14 @@ bool Loopo2Editor::shouldDropFilesWhenDraggedExternally (const juce::DragAndDrop
 void Loopo2Editor::rowOutputChanged (int note, int bus)
 {
     const auto targets = editTargets (note);
-    if (targets.count() > 1) loopo.setOutputForNotes (targets, bus);
+    if (targets.count() > 1) loopo.setOutputForNotes (targets, bus, Loopo2Processor::SelectionHint { selection.notes, selection.notes });
     else                     loopo.setLoopOutput (note, bus);
 }
 
 void Loopo2Editor::rowSpeedChanged (int note, int speedIndex)
 {
     const auto targets = editTargets (note);
-    if (targets.count() > 1) loopo.setSpeedForNotes (targets, speedIndex);
+    if (targets.count() > 1) loopo.setSpeedForNotes (targets, speedIndex, Loopo2Processor::SelectionHint { selection.notes, selection.notes });
     else                     loopo.setLoopSpeed (note, speedIndex);
 }
 
@@ -366,7 +396,7 @@ bool Loopo2Editor::keyPressed (const juce::KeyPress& key)
     }
     if ((code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) && selection.notes.any())
     {
-        loopo.clearNotes (selection.notes);
+        loopo.clearNotes (selection.notes, Loopo2Processor::SelectionHint { selection.notes, selection.notes });
         return true;
     }
     return false;
@@ -378,6 +408,22 @@ void Loopo2Editor::timerCallback()
         rows[(size_t) note]->setSounding (loopo.getEngine().isNoteSounding (note));
     if (outputsReadout.isVisible())
         updateOutputsReadout();
+
+    // Twice a second: the load readout (peak is "since last update").
+    if (loadReadout.isVisible() && ++loadReadoutTicks >= 15)
+    {
+        loadReadoutTicks = 0;
+        const auto s = loopo.takeAudioStats();
+        loadReadout.setText (s.lastBlockSize == 0
+                                 ? juce::String ("Audio load: no audio processed yet")
+                                 : "Audio load: " + juce::String (s.averageLoadPercent, 1) + "% avg, "
+                                       + juce::String (s.peakLoadPercent, 1) + "% peak; over budget: "
+                                       + juce::String (s.overBudgetBlocks) + "; block "
+                                       + juce::String (s.lastBlockSize) + "; position jumps: "
+                                       + juce::String (s.positionJumps) + "; stuck playhead: "
+                                       + juce::String (s.stalePositions),
+                             juce::dontSendNotification);
+    }
 }
 
 void Loopo2Editor::updateOutputsReadout()

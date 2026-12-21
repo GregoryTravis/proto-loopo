@@ -1,4 +1,5 @@
 #include "Engine/LoopSample.h"
+#include "Engine/LoopTable.h"
 #include "Plugin/PluginState.h"
 
 #include <set>
@@ -245,7 +246,7 @@ public:
                 expect (! parsed.warnings.isEmpty(), juce::String (c.description) + " should warn");
                 for (const auto& e : parsed.snapshot->loops)
                 {
-                    expect (juce::isPositiveAndBelow (e.note, 128) && juce::isPositiveAndBelow (e.output, 16)
+                    expect (juce::isPositiveAndBelow (e.note, 128) && juce::isPositiveAndBelow (e.output, kNumOutputBuses)
                                 && juce::isPositiveAndBelow (e.speedIndex, 5),
                             juce::String (c.description) + ": loaded values in range");
                     expect (e.name.length() <= state::kMaxNameLength);
@@ -268,7 +269,7 @@ public:
             for (int n = 40; n < 48; ++n)
             {
                 state::LoopEntry e;
-                e.note = n; e.output = n % 16; e.speedIndex = n % 5; e.name = "n" + juce::String (n);
+                e.note = n; e.output = n % kNumOutputBuses; e.speedIndex = n % 5; e.name = "n" + juce::String (n);
                 e.flac = fakeFlac ("abcdef");
                 snap.loops.push_back (e);
             }
@@ -296,7 +297,7 @@ public:
                 std::set<int> notes;
                 for (const auto& e : parsed.snapshot->loops)
                 {
-                    if (! (juce::isPositiveAndBelow (e.note, 128) && juce::isPositiveAndBelow (e.output, 16)
+                    if (! (juce::isPositiveAndBelow (e.note, 128) && juce::isPositiveAndBelow (e.output, kNumOutputBuses)
                            && juce::isPositiveAndBelow (e.speedIndex, 5) && notes.insert (e.note).second
                            && e.flac.getSize() >= 4 && std::memcmp (e.flac.getData(), "fLaC", 4) == 0))
                     {

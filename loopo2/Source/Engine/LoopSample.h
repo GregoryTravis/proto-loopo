@@ -2,6 +2,7 @@
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <memory>
+#include <vector>
 
 namespace loopo2
 {
@@ -20,6 +21,10 @@ struct LoopSample
     juce::String name;                // file name without extension, for display
     juce::String originalPath;        // full path when first loaded; may no longer exist
     juce::MemoryBlock flacData;
+    // Waveform overview for the editor: peak level (0..1+, all channels) of
+    // kOverviewPoints equal slices of the loop. Empty for test-made loops.
+    static constexpr int kOverviewPoints = 256;
+    std::vector<float> overview;
 
     int getNumSamples() const noexcept  { return audio.getNumSamples(); }
     int getNumChannels() const noexcept { return audio.getNumChannels(); }
@@ -70,6 +75,9 @@ LoopLoadResult makeLoopFromAudio (const juce::AudioBuffer<float>& audio,
 // Writes the loop's FLAC bytes to a file (used for dragging a loop out when
 // the original file is gone).
 bool writeLoopAsFlac (const LoopSample& sample, const juce::File& destination);
+
+// Fills `overview` from `audio` (done for every loop when it's built).
+void computeOverview (LoopSample& sample);
 
 // True if `file` has an extension our format manager can read.
 bool isSupportedAudioFile (const juce::File& file);

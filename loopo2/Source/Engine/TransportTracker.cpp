@@ -22,6 +22,8 @@ void TransportTracker::reset()
     bpm = kDefaultBpm;
     blockStartBeat = 0.0;
     freeRunBeat = 0.0;
+    haveLastHostPosition = false;
+    lastHostTime.reset();
     beatsPerSample = bpm / 60.0 / sampleRate;
 }
 
@@ -34,10 +36,27 @@ void TransportTracker::beginBlock (const TransportInfo& info, int numSamples)
 
     double start = freeRunBeat;
 
+    bool hostPositionUsed = false;
     if (info.isPlaying)
     {
         if (info.ppqPosition.has_value() && isUsableBeat (*info.ppqPosition))
-            start = *info.ppqPosition;
+        {
+            const double ppq = *info.ppqPosition;
+            // Same ppq as last block, but time moved on (or there's no time):
+            // stale. The same ppq *and* time is a re-render of the same range,
+            // which should give the same audio, so that still snaps.
+            const bool samePpq = haveLastHostPosition && juce::exactlyEqual (ppq, lastHostPpq);   // exact: a real host repeat
+            const bool timeMoved = ! info.timeInSamples.has_value() || ! lastHostTime.has_value()
+                                   || *info.timeInSamples != *lastHostTime;
+            if (samePpq && timeMoved && numSamples > 0)
+                ++stalePositions;          // start stays at freeRunBeat: carry on
+            else
+                start = ppq;
+            haveLastHostPosition = true;
+            lastHostPpq = ppq;
+            lastHostTime = info.timeInSamples;
+            hostPositionUsed = true;
+        }
         else if (info.timeInSamples.has_value())
         {
             const auto fromSamples = (double) *info.timeInSamples * beatsPerSample;
@@ -45,6 +64,9 @@ void TransportTracker::beginBlock (const TransportInfo& info, int numSamples)
                 start = fromSamples;
         }
     }
+
+    if (! hostPositionUsed)
+        haveLastHostPosition = false;
 
     blockStartBeat = start;
     freeRunBeat = start + (double) juce::jmax (0, numSamples) * beatsPerSample;

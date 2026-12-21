@@ -212,6 +212,39 @@ public:
             expectWithinAbsoluteError ((double) playing.getSample (0, 0), frac (5.0 / 4.0), 1e-4);
         }
 
+        beginTest ("a playing host that repeats its position doesn't replay the same block");
+        {
+            // Logic may hand back the same ppq for consecutive render calls.
+            // Snapping to it would play one block's slice over and over.
+            EngineRig rig (kSr);
+            rig.table.slots[48].sample = rampLoop();
+            auto info = EngineRig::playingAt (10.0, kBpm);
+            info.timeInSamples = 0;
+            rig.render (480, info, EngineRig::noteOn (48));
+            info.timeInSamples = 480;                       // time moved, ppq didn't
+            auto out = rig.render (480, info);
+            expectWithinAbsoluteError ((double) out.getSample (0, 0),
+                                       frac ((10.0 + 480 * kBeatsPerSample) / 4.0), 1e-4, "carries on");
+            expectEquals (rig.engine.getTransport().getStalePositionCount(), 1);
+
+            info.timeInSamples.reset();                     // no time at all: same rule
+            out = rig.render (480, info);
+            expectWithinAbsoluteError ((double) out.getSample (0, 0),
+                                       frac ((10.0 + 960 * kBeatsPerSample) / 4.0), 1e-4, "still carries on");
+            expectEquals (rig.engine.getTransport().getStalePositionCount(), 2);
+
+            // A moving position snaps as always.
+            info = EngineRig::playingAt (20.0, kBpm);
+            info.timeInSamples = 5000;
+            out = rig.render (480, info);
+            expectWithinAbsoluteError ((double) out.getSample (0, 0), frac (20.0 / 4.0), 1e-4, "snaps");
+
+            // Same position and same time: a re-render of the same range gives the same audio.
+            auto again = rig.render (480, info);
+            expectWithinAbsoluteError ((double) again.getSample (0, 0), frac (20.0 / 4.0), 1e-4, "re-render");
+            expectEquals (rig.engine.getTransport().getStalePositionCount(), 2);
+        }
+
         beginTest ("bad host values don't break playback");
         {
             EngineRig rig (kSr);

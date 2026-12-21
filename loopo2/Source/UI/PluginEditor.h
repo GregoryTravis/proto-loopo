@@ -51,6 +51,8 @@ public:
     void dropForTesting (Loopo2Editor& source, int targetNote, MoveMode mode)  { dropFrom (source, targetNote, mode); }
     juce::StringArray getDragFilesForTesting() const     { return filesForDrag(); }
     bool isUndoEnabledForTesting() const                 { return undoButton.isEnabled(); }
+    void refreshForTesting()                             { refreshAll(); }
+    void timerTickForTesting()                           { timerCallback(); }
 
 protected:
     bool shouldDropFilesWhenDraggedExternally (const juce::DragAndDropTarget::SourceDetails&,
@@ -108,6 +110,8 @@ private:
     juce::ToggleButton linearInterpolation { "Linear interpolation (like v1; default is cubic)" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> linearInterpolationAttachment;
     juce::Label outputsReadout;   // which outputs the host gives us (diagnostic)
+    juce::Label loadReadout;      // audio load etc. (diagnostic)
+    int loadReadoutTicks = 0;
     void updateOutputsReadout();
 
     juce::Viewport viewport;

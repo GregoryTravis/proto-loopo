@@ -253,6 +253,85 @@ public:
             expect (q.getNumUndoStepsForTesting() > 250);
         }
 
+        beginTest ("edits tell the host the state changed; restoring state doesn't");
+        {
+            struct Listener : juce::AudioProcessorListener
+            {
+                int stateChanges = 0, editCountChanges = 0, editCountIndex = -1;
+                void audioProcessorParameterChanged (juce::AudioProcessor*, int index, float) override
+                {
+                    if (index == editCountIndex) ++editCountChanges;
+                }
+                void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails& d) override
+                {
+                    if (d.nonParameterStateChanged) ++stateChanges;
+                }
+            } listener;
+
+            Loopo2Processor source;
+            source.setLoop (60, namedLoop ("s"));
+            source.setPresetName ("several");
+            source.setPresetName ("edits");      // the saved edit count isn't 0
+            juce::MemoryBlock state;
+            source.getStateInformation (state);
+
+            Loopo2Processor p;
+            auto* editCount = p.getParameters().getParameter (Loopo2Processor::kEditCountParamId);
+            listener.editCountIndex = editCount->getParameterIndex();
+            expect (! editCount->isAutomatable(), "the edit counter isn't automatable");
+            p.addListener (&listener);
+            p.setStateInformation (state.getData(), (int) state.getSize());
+            expectEquals (listener.stateChanges, 0, "a host restore isn't a change");
+            expectEquals (listener.editCountChanges, 0, "restoring doesn't touch the edit counter");
+            const int changesAfterRestore = listener.editCountChanges;
+            p.setLoop (61, namedLoop ("t"));
+            expectEquals (listener.stateChanges, 1);
+            expectEquals (listener.editCountChanges, changesAfterRestore + 1, "an edit changes the hidden parameter");
+            p.moveNotes (notesOf ({ 61 }), 2, MoveMode::move);
+            p.undo();
+            expectEquals (listener.stateChanges, 3, "edit, undo");
+            expectEquals (listener.editCountChanges, changesAfterRestore + 3);
+            p.setPresetName ("renamed");
+            expectEquals (listener.stateChanges, 4);
+            p.removeListener (&listener);
+
+            // It wraps instead of running out of range.
+            for (int i = 0; i < Loopo2Processor::kEditCountWrap + 5; ++i)
+                p.setPresetName ("n" + juce::String (i));
+            expect (editCount->getValue() >= 0.0f && editCount->getValue() <= 1.0f);
+        }
+
+        beginTest ("global speed and interpolation changes from the GUI are undo steps; automation isn't");
+        {
+            Loopo2Processor p;
+            auto* speed = p.getParameters().getParameter (Loopo2Processor::kGlobalSpeedParamId);
+            auto* interp = p.getParameters().getParameter (Loopo2Processor::kLinearInterpolationParamId);
+            const float oneX = speed->getValue();
+            const float twoX = speed->convertTo0to1 (3.0f);
+
+            // What the editor's attachments do: a complete gesture.
+            speed->beginChangeGesture();
+            speed->setValueNotifyingHost (twoX);
+            speed->endChangeGesture();
+            interp->beginChangeGesture();
+            interp->setValueNotifyingHost (1.0f);
+            interp->endChangeGesture();
+            expect (p.canUndo());
+            expect (p.getUndoDescription().containsIgnoreCase ("interpolation"));
+
+            p.undo();
+            expectEquals (interp->getValue(), 0.0f);
+            p.undo();
+            expectEquals (speed->getValue(), oneX);
+            p.redo();
+            expectEquals (speed->getValue(), twoX);
+
+            // Host automation: no gesture, no undo step.
+            const auto stepsBefore = p.getNumUndoStepsForTesting();
+            speed->setValueNotifyingHost (oneX);
+            expectEquals (p.getNumUndoStepsForTesting(), stepsBefore);
+        }
+
         beginTest ("loading a preset is undoable; the host restoring state clears history");
         {
             Loopo2Processor source;
@@ -335,6 +414,56 @@ public:
             expectEquals (picture (p.getSlots(), 30, 5), juce::String ("a b c d e"));
             ed->keyPressed (juce::KeyPress ('z', cmd.withFlags (juce::ModifierKeys::shiftModifier), 0));
             expectEquals (picture (p.getSlots(), 30, 5), juce::String ("e b c d a"));
+        }
+
+        beginTest ("editor: undo reselects what was dragged; redo reselects where it landed");
+        {
+            Loopo2Processor p;
+            p.editSlots ("setup", [] (SlotArray& s) { s = slotsFrom (30, "a b c d e"); });
+            std::unique_ptr<Loopo2Editor> ed (dynamic_cast<Loopo2Editor*> (p.createEditor()));
+            const juce::ModifierKeys none, shift (juce::ModifierKeys::shiftModifier);
+
+            ed->clickRowForTesting (30, none);              // single: a onto d
+            ed->beginDragForTesting (30);
+            ed->dropForTesting (*ed, 33, MoveMode::move);
+            expect (ed->getSelection().notes == notesOf ({ 33 }));
+            p.undo();
+            ed->refreshForTesting();
+            expect (ed->getSelection().notes == notesOf ({ 30 }), "undo selects the source");
+            p.redo();
+            ed->refreshForTesting();
+            expect (ed->getSelection().notes == notesOf ({ 33 }), "redo selects the target");
+            p.undo();
+            ed->refreshForTesting();
+
+            ed->clickRowForTesting (31, none);              // several, cmd-drag
+            ed->clickRowForTesting (32, shift);
+            ed->beginDragForTesting (31);
+            ed->dropForTesting (*ed, 33, MoveMode::permute);
+            expect (ed->getSelection().notes == notesOf ({ 33, 34 }));
+            ed->keyPressed (juce::KeyPress ('z', juce::ModifierKeys (juce::ModifierKeys::commandModifier), 0));
+            ed->refreshForTesting();
+            expect (ed->getSelection().notes == notesOf ({ 31, 32 }));
+
+            // Edits that carry no selection (e.g. a file load) leave it alone.
+            p.setLoop (40, namedLoop ("z"));
+            p.undo();
+            ed->refreshForTesting();
+            expect (ed->getSelection().notes == notesOf ({ 31, 32 }));
+        }
+
+        beginTest ("loops carry a waveform overview");
+        {
+            juce::AudioBuffer<float> b (2, 1000);
+            b.clear();
+            b.setSample (0, 10, 0.5f);      // a spike near the start
+            b.setSample (1, 990, -0.8f);    // and near the end, other channel
+            auto loop = makeLoopFromAudio (b, 44100.0, "spikes").sample;
+            expectEquals ((int) loop->overview.size(), LoopSample::kOverviewPoints);
+            // 1000 samples in 256 slices: sample 10 is in slice 2, sample 990 in slice 253.
+            expectWithinAbsoluteError (loop->overview[2], 0.5f, 1e-3f);
+            expectWithinAbsoluteError (loop->overview[253], 0.8f, 1e-3f);
+            expectEquals (loop->overview[128], 0.0f);
         }
 
         beginTest ("editor: Delete clears the selected loops (one undo step)");

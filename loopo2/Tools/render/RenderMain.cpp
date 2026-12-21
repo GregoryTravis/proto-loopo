@@ -10,9 +10,11 @@
 #include "render/Fixtures.h"
 #include "render/HostedState.h"
 #include "render/AuRegistration.h"
+#include "render/AllocCounter.h"
 #include "render/MidiTimeline.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <algorithm>
 #include <iostream>
 
 using namespace loopo2;
@@ -27,6 +29,7 @@ const char* const kUsage = R"(usage:
 What to play:
   --midi FILE            MIDI file (notes + tempo map). Without it: no notes, 120 bpm.
   --hold NOTE            note-on at the very start of the render (repeatable)
+  --hold-all             note-on for every note that has a loop (worst case)
   --start-beat B         beat where the render starts (default -4: one 4/4 bar
                          before bar 1, so host time starts negative like a
                          Logic count-in). Notes before it are not played.
@@ -40,14 +43,14 @@ Plugin state:
   --loop NOTE=FILE       put an audio file on a note (repeatable). NOTE: 48 or C2
                          (Logic naming, middle C = C3)
   --loop-dir DIR[@NOTE]  load a folder as a bank, sorted by name, from NOTE (default C2/48)
-  --route NOTE=OUT       a note's output: Main, 3-4 ... 31-32, or 1..16 (1 = Main)
+  --route NOTE=OUT       a note's output: Main, 3-4 ... 29-30, or 1..15 (1 = Main)
   --speed NOTE=X         per-loop speed: 1/4x 1/2x 1x 2x 4x
   --global-speed X       global speed: 1/4x 1/2x 1x 2x 4x
   --save-state FILE      write the resulting state (a .loopo2 preset)
 
 Rendering:
   --out FILE             output WAV
-  --buses N              stereo buses to write: 1 = main only, 16 = all (default 1)
+  --buses N              stereo buses to write: 1 = main only, 15 = all (default 1)
   --sr RATE              sample rate (default 44100)
   --block N              block size (default 512)
   --bits N               16, 24 or 32 (float) (default 32)
@@ -58,6 +61,13 @@ Rendering:
                          so it needn't be installed.
   --verbose              print what the processor reports (buses, state size)
   --require-audio        fail (exit 3) if every output bus is silent
+  --host-buses N         with --plugin: enable only the first N output buses
+                         of the hosted plugin (default: all)
+  --require-no-alloc     with --bench: fail (exit 4) if processBlock touched
+                         the heap
+  --bench                time every processBlock call and count heap
+                         allocations/frees inside it; prints a summary
+                         (--out is optional with this)
 
 Comparing with Loopo v1 (SamplerPlugin):
   --v1-bank DIR          give a hosted v1 plugin (--plugin PATH) its state:
@@ -80,6 +90,7 @@ Comparing with Loopo v1 (SamplerPlugin):
                          --out is optional with this
   --aupreset FILE        start the hosted AU from an .aupreset (needs --plugin au)
   --ui-select NOTE       ... with NOTE selected (repeat to add more, like cmd-click)
+  --ui-hold NOTE         ... with NOTE playing (repeatable)
 )";
 
 int fail (const juce::String& message)
@@ -230,7 +241,9 @@ int main (int argc, char* argv[])
     double startBeat = -4.0, seconds = -1.0, tail = 1.0, sampleRate = 44100.0, noMidiBpm = 120.0;
     int block = 512, buses = 1, bits = 32;
     bool stopped = false;
-    bool verbose = false, requireAudio = false;
+    bool verbose = false, requireAudio = false, bench = false, holdAll = false;
+    int hostBuses = 0;
+    bool requireNoAlloc = false;
     bool normalize = true, midiAtBlockStart = false, midiOneBlockEarly = false;
     int linearInterp = -1;   // -1: leave the state's setting
     juce::File v1Bank;
@@ -239,7 +252,7 @@ int main (int argc, char* argv[])
     juce::String presetName;
     int uiWidth = 720, uiHeight = 620;
     bool uiAdvanced = false;
-    juce::StringArray uiSelect;
+    juce::StringArray uiSelect, uiHold;
 
     const auto cwd = juce::File::getCurrentWorkingDirectory();
     for (int i = 0; i < args.size(); ++i)
@@ -276,6 +289,10 @@ int main (int argc, char* argv[])
         else if (a == "--stopped")      stopped = true;
         else if (a == "--verbose")      verbose = true;
         else if (a == "--require-audio") requireAudio = true;
+        else if (a == "--bench")         bench = true;
+        else if (a == "--hold-all")      holdAll = true;
+        else if (a == "--host-buses")    hostBuses = next().getIntValue();
+        else if (a == "--require-no-alloc") requireNoAlloc = true;
         else if (a == "--no-normalize") normalize = false;
         else if (a == "--interp")
         {
@@ -293,6 +310,7 @@ int main (int argc, char* argv[])
         else if (a == "--preset-name")  presetName = next();
         else if (a == "--ui-advanced")  uiAdvanced = true;
         else if (a == "--ui-select")    uiSelect.add (next());
+        else if (a == "--ui-hold")      uiHold.add (next());
         else if (a == "--ui-size")
         {
             const auto size = next();
@@ -348,11 +366,11 @@ int main (int argc, char* argv[])
             return fail ("unknown option " + a + " (try --help)");
     }
 
-    if (outFile == juce::File() && snapshotFile == juce::File() && saveAuPresetFile == juce::File())
+    if (outFile == juce::File() && snapshotFile == juce::File() && saveAuPresetFile == juce::File() && ! bench)
         return fail ("--out is required");
     if (! (sampleRate >= 8000.0 && sampleRate <= 384000.0)) return fail ("bad --sr");
     if (block < 1 || block > 65536) return fail ("bad --block");
-    if (buses < 1 || buses > kNumOutputBuses) return fail ("--buses must be 1..16");
+    if (buses < 1 || buses > kNumOutputBuses) return fail ("--buses must be 1..15");
     if (bits != 16 && bits != 24 && bits != 32) return fail ("--bits must be 16, 24 or 32");
 
     // ---- build the plugin state with the built-in processor
@@ -419,7 +437,23 @@ int main (int argc, char* argv[])
 
     if (snapshotFile != juce::File())
     {
+        if (! uiHold.isEmpty())
+        {
+            // Play the notes for one block so the editor shows them sounding.
+            builder.prepareToPlay (sampleRate, block);
+            juce::AudioBuffer<float> scratch (builder.getTotalNumOutputChannels(), block);
+            juce::MidiBuffer notes;
+            for (auto& h : uiHold)
+            {
+                const int n = parseNote (h);
+                if (n < 0) return fail ("bad --ui-hold " + h);
+                notes.addEvent (juce::MidiMessage::noteOn (1, n, (juce::uint8) 100), 0);
+            }
+            builder.processBlock (scratch, notes);
+        }
         std::unique_ptr<juce::AudioProcessorEditor> editor (builder.createEditor());
+        if (auto* loopoEditor = dynamic_cast<Loopo2Editor*> (editor.get()))
+            loopoEditor->timerTickForTesting();
         editor->setSize (uiWidth, uiHeight);
         if (auto* loopoEditor = dynamic_cast<Loopo2Editor*> (editor.get()))
             for (int i = 0; i < uiSelect.size(); ++i)
@@ -451,12 +485,24 @@ int main (int argc, char* argv[])
     // ---- the processor to render with
     std::unique_ptr<juce::AudioPluginInstance> hosted;
     juce::AudioProcessor* proc = &builder;
+    std::int64_t footprintBeforeHost = -1;
     if (pluginPath.isNotEmpty())
     {
+        if (bench)
+            footprintBeforeHost = render::processFootprintBytes();
         juce::String error;
         hosted = hostPlugin (pluginPath, sampleRate, block, error);
         if (hosted == nullptr)
             return fail (error);
+        if (hostBuses > 0)
+        {
+            auto layout = hosted->getBusesLayout();
+            for (int i = hostBuses; i < layout.outputBuses.size(); ++i)
+                layout.outputBuses.getReference (i) = juce::AudioChannelSet::disabled();
+            if (! hosted->setBusesLayout (layout))
+                return fail ("the hosted plugin refused " + juce::String (hostBuses) + " output buses");
+            hosted->prepareToPlay (sampleRate, block);
+        }
         // The host's setStateInformation wants its wrapper format, not our bytes.
         const auto format = hosted->getPluginDescription().pluginFormatName;
         juce::MemoryBlock wrapped;
@@ -478,8 +524,29 @@ int main (int argc, char* argv[])
         }
         if (wrapped.isEmpty())
             return fail ("don't know how to pass state to a hosted " + format + " plugin");
+        const auto ls0 = juce::Time::getHighResolutionTicks();
         hosted->setStateInformation (wrapped.getData(), (int) wrapped.getSize());
+        const auto ls1 = juce::Time::getHighResolutionTicks();
         proc = hosted.get();
+        if (bench)
+        {
+            const auto fpBefore = render::processFootprintBytes();
+            juce::MemoryBlock saved;
+            const auto gs0 = juce::Time::getHighResolutionTicks();
+            hosted->getStateInformation (saved);
+            const auto gs1 = juce::Time::getHighResolutionTicks();
+            const auto fpAfter = render::processFootprintBytes();
+            std::cout << "bench: through the " << format << " wrapper: restoring state took "
+                      << juce::String (1000.0 * juce::Time::highResolutionTicksToSeconds (ls1 - ls0), 1)
+                      << " ms; saving took " << juce::String (1000.0 * juce::Time::highResolutionTicksToSeconds (gs1 - gs0), 1)
+                      << " ms, made " << juce::String ((double) saved.getSize() / 1048576.0, 1)
+                      << " MB, footprint +" << juce::String ((double) (fpAfter - fpBefore) / 1048576.0, 1) << " MB" << std::endl;
+        }
+        if (bench)
+        {
+            wrapped.reset();
+            stateBlob.reset();
+        }
 
         if (saveAuPresetFile != juce::File())
         {
@@ -537,6 +604,10 @@ int main (int argc, char* argv[])
 
     struct TimedEvent { int sample; juce::MidiMessage message; };
     std::vector<TimedEvent> timed;
+    if (holdAll)
+        for (int note = 0; note < kNumNotes; ++note)
+            if (builder.getSlot (note).sample != nullptr)
+                holdNotes.push_back (note);
     for (int note : holdNotes)
         timed.push_back ({ 0, juce::MidiMessage::noteOn (1, note, (juce::uint8) 100) });
     for (const auto& e : timeline.getEvents())
@@ -580,6 +651,23 @@ int main (int argc, char* argv[])
     }
 
     // ---- render
+    std::vector<double> benchLoad;
+    std::int64_t benchAllocs = 0, benchFrees = 0;
+    int firstAllocBlock = -1;
+    if (bench)
+    {
+        benchLoad.reserve (blockStarts.size());
+        // Self-check: the counter must see a deliberate allocation.
+        render::allocCounterBegin();
+        static void* volatile escape = nullptr;   // keeps the compiler from eliding the pair
+        escape = std::malloc (1000);
+        std::free (escape);
+        render::allocCounterEnd();
+        render::allocCounterResetFirstStack();
+        std::cout << "bench: allocation counter self-check saw " << render::allocCounterAllocations()
+                  << " allocations, " << render::allocCounterFrees() << " frees (expect 1 and 1)" << std::endl;
+    }
+
     const int procChannels = proc->getTotalNumOutputChannels();
     const int outChannels = juce::jmin (buses * 2, procChannels);
     juce::AudioBuffer<float> output (outChannels, totalSamples);
@@ -622,10 +710,126 @@ int main (int argc, char* argv[])
             ++nextEvent;
         }
 
-        proc->processBlock (view, midi);
+        if (bench)
+        {
+            render::allocCounterBegin();
+            const auto t0 = juce::Time::getHighResolutionTicks();
+            proc->processBlock (view, midi);
+            const auto t1 = juce::Time::getHighResolutionTicks();
+            render::allocCounterEnd();
+            benchLoad.push_back (juce::Time::highResolutionTicksToSeconds (t1 - t0) * sampleRate / (double) len);
+            benchAllocs += render::allocCounterAllocations();
+            benchFrees += render::allocCounterFrees();
+            if (render::allocCounterAllocations() + render::allocCounterFrees() > 0 && firstAllocBlock < 0)
+                firstAllocBlock = (int) bi;
+        }
+        else
+        {
+            proc->processBlock (view, midi);
+        }
 
         for (int ch = 0; ch < outChannels; ++ch)
             output.copyFrom (ch, pos, view, ch, 0, len);
+    }
+
+    if (bench)
+    {
+        auto sorted = benchLoad;
+        std::sort (sorted.begin(), sorted.end());
+        auto pct = [&] (double q) { return sorted.empty() ? 0.0 : 100.0 * sorted[(size_t) std::min ((double) sorted.size() - 1, q * (double) sorted.size())]; };
+        double sum = 0.0;
+        for (auto v : benchLoad) sum += v;
+        int over = 0;
+        for (auto v : benchLoad) over += v > 1.0 ? 1 : 0;
+        std::cout << "bench: " << benchLoad.size() << " blocks of " << block << " @ " << sampleRate << " Hz, "
+                  << holdNotes.size() << " notes held, " << proc->getTotalNumOutputChannels() << " channels"
+                  << (pluginPath.isNotEmpty() ? " (hosted " + pluginPath + ")" : juce::String()) << "\n"
+                  << "  load per block (% of the block's duration): mean "
+                  << juce::String (benchLoad.empty() ? 0.0 : 100.0 * sum / (double) benchLoad.size(), 3)
+                  << ", p50 " << juce::String (pct (0.5), 3) << ", p99 " << juce::String (pct (0.99), 3)
+                  << ", p99.9 " << juce::String (pct (0.999), 3) << ", max " << juce::String (pct (1.0), 3)
+                  << "; blocks over 100%: " << over << "\n"
+                  << "  heap inside processBlock: " << benchAllocs << " allocations, " << benchFrees << " frees"
+                  << (firstAllocBlock >= 0 ? " (first in block " + juce::String (firstAllocBlock) + ")" : juce::String())
+                  << (render::allocCounterAvailable() ? juce::String() : juce::String (" (not measurable here)"))
+                  << std::endl;
+        {
+            juce::MemoryBlock st;
+            const auto g0 = juce::Time::getHighResolutionTicks();
+            builder.getStateInformation (st);
+            const auto g1 = juce::Time::getHighResolutionTicks();
+            Loopo2Processor restored;
+            restored.setStateInformation (st.getData(), (int) st.getSize());
+            const auto g2 = juce::Time::getHighResolutionTicks();
+            std::cout << "  state: " << juce::String ((double) st.getSize() / 1048576.0, 1) << " MB; getStateInformation "
+                      << juce::String (1000.0 * juce::Time::highResolutionTicksToSeconds (g1 - g0), 1) << " ms, setStateInformation "
+                      << juce::String (1000.0 * juce::Time::highResolutionTicksToSeconds (g2 - g1), 1) << " ms (message thread in Logic)"
+                      << std::endl;
+        }
+        {
+            // What a save would cost without the stored FLAC: encode every loop
+            // again (same settings as the plugin), or write it uncompressed.
+            double flacMs = 0.0, wav24Ms = 0.0, rawMs = 0.0;
+            std::int64_t flacOut = 0, wav24Out = 0, rawOut = 0;
+            for (int note = 0; note < kNumNotes; ++note)
+            {
+                auto s = builder.getSlot (note).sample;
+                if (s == nullptr)
+                    continue;
+                const int chans = juce::jmin (2, s->audio.getNumChannels());
+                auto encodeWith = [&] (juce::AudioFormat& fmt, int bitDepth, double& ms, std::int64_t& outBytes)
+                {
+                    juce::MemoryBlock out;
+                    const auto t0 = juce::Time::getHighResolutionTicks();
+                    {
+                        auto* stream = new juce::MemoryOutputStream (out, false);
+                        std::unique_ptr<juce::AudioFormatWriter> w (fmt.createWriterFor (stream, s->sourceSampleRate, (unsigned int) chans, bitDepth, {}, 0));
+                        if (w == nullptr) { delete stream; return; }
+                        w->writeFromAudioSampleBuffer (s->audio, 0, s->audio.getNumSamples());
+                    }
+                    ms += 1000.0 * juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0);
+                    outBytes += (std::int64_t) out.getSize();
+                };
+                juce::FlacAudioFormat flacFmt;
+                juce::WavAudioFormat wavFmt;
+                encodeWith (flacFmt, 24, flacMs, flacOut);
+                encodeWith (wavFmt, 24, wav24Ms, wav24Out);
+                const auto t0 = juce::Time::getHighResolutionTicks();
+                juce::MemoryBlock raw ((size_t) chans * (size_t) s->audio.getNumSamples() * sizeof (float));
+                for (int ch = 0; ch < chans; ++ch)
+                    std::memcpy ((float*) raw.getData() + (size_t) ch * (size_t) s->audio.getNumSamples(),
+                                 s->audio.getReadPointer (ch), (size_t) s->audio.getNumSamples() * sizeof (float));
+                rawMs += 1000.0 * juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0);
+                rawOut += (std::int64_t) raw.getSize();
+            }
+            auto mb = [] (std::int64_t b) { return juce::String ((double) b / 1048576.0, 1) + " MB"; };
+            std::cout << "  save without stored FLAC: re-encode FLAC-24 " << juce::String (flacMs, 0) << " ms -> " << mb (flacOut)
+                      << "; WAV-24 " << juce::String (wav24Ms, 0) << " ms -> " << mb (wav24Out)
+                      << "; raw float " << juce::String (rawMs, 0) << " ms -> " << mb (rawOut) << std::endl;
+        }
+        std::int64_t audioBytes = 0, flacBytes = 0;
+        for (int note = 0; note < kNumNotes; ++note)
+            if (auto s = builder.getSlot (note).sample)
+            {
+                audioBytes += (std::int64_t) s->audio.getNumChannels() * s->audio.getNumSamples() * (std::int64_t) sizeof (float);
+                flacBytes += (std::int64_t) s->flacData.getSize();
+            }
+        if (footprintBeforeHost >= 0)
+            std::cout << "  memory: the hosted plugin added "
+                      << juce::String ((double) (render::processFootprintBytes() - footprintBeforeHost) / 1048576.0, 1)
+                      << " MB to the process footprint (measured after rendering)" << std::endl;
+        std::cout << "  memory: loops hold " << juce::String ((double) audioBytes / 1048576.0, 1) << " MB of float audio + "
+                  << juce::String ((double) flacBytes / 1048576.0, 1) << " MB of FLAC; process footprint "
+                  << juce::String ((double) render::processFootprintBytes() / 1048576.0, 1) << " MB" << std::endl;
+        if (benchAllocs > 0)
+            std::cout << "  first allocation's call stack:\n" << render::allocCounterFirstStack() << std::endl;
+        if (requireNoAlloc && benchAllocs + benchFrees > 0)
+        {
+            std::cerr << "loopo2-render: processBlock used the heap (--require-no-alloc)" << std::endl;
+            return 4;
+        }
+        if (outFile == juce::File())
+            return 0;
     }
 
     proc->releaseResources();

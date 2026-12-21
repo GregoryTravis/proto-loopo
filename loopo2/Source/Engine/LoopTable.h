@@ -8,7 +8,11 @@ namespace loopo2
 {
 
 constexpr int kNumNotes = 128;
-constexpr int kNumOutputBuses = 16;
+// 15, not 16: JUCE's AudioBuffer holds up to 31 channel pointers without a
+// heap allocation (32 slots, one for a null end marker), and the AU wrapper
+// builds one every block, so 32 channels would malloc on the audio thread
+// each block. 15 stereo buses = 30 channels. (Still so in JUCE 9.0.7.)
+constexpr int kNumOutputBuses = 15;
 // Every loop file is one 4/4 bar, stretched to fit (decided 2026-12-19).
 constexpr double kBeatsPerLoop = 4.0;
 
@@ -26,7 +30,7 @@ inline double speedForIndex (int index) noexcept
 
 // Output names as Logic shows them: bus 0 is "Main" (the instrument's own
 // channel strip); bus 1 is "3-4" (the aux fed by channels 3-4), and so on up
-// to "31-32". Logic's own instruments (Sampler etc.) label outputs this way.
+// to "29-30". Logic's own instruments (Sampler etc.) label outputs this way.
 inline juce::String outputBusName (int bus)
 {
     if (bus <= 0)
@@ -34,7 +38,7 @@ inline juce::String outputBusName (int bus)
     return juce::String (bus * 2 + 1) + "-" + juce::String (bus * 2 + 2);
 }
 
-// Parses "Main", "3-4" (or just "3"), or a bus number 1..16 (1 = Main).
+// Parses "Main", "3-4" (or just "3"), or a bus number 1..15 (1 = Main).
 // Returns -1 if it isn't one.
 inline int parseOutputBus (const juce::String& text)
 {

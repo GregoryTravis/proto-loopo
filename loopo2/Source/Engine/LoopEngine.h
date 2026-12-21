@@ -11,7 +11,7 @@ namespace loopo2
 {
 
 // The real-time part of Loopo2. Owns per-note voice state (held / envelope)
-// and renders all sounding loops into up to 16 stereo output buses.
+// and renders all sounding loops into up to 15 stereo output buses.
 //
 // Model: every loop is always "playing" on a virtual timeline 4 beats long
 // (scaled by speed). Note-on fades it in at whatever point it is at, note-off

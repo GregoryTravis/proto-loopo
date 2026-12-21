@@ -47,7 +47,7 @@ transport driven by the MIDI file's tempo map, and writes a WAV:
 R=build/loopo2-render_artefacts/Release/loopo2-render
 $R make-fixtures /tmp/fx                                   # test loops + MIDI files
 $R --midi /tmp/fx/basic.mid --loop C2=/tmp/fx/loop-a.wav --loop D2=/tmp/fx/loop-b.wav --out out.wav
-$R --loop-dir ~/loopo-banks/x/loops --midi song.mid --buses 16 --out all-buses.wav
+$R --loop-dir ~/loopo-banks/x/loops --midi song.mid --buses 15 --out all-buses.wav
 $R --state my.loopo2 --start-beat 0 --hold C2 --out from-bar1.wav  # default start is beat -4
 $R ... --plugin au                                   # through the real built AU (not installed)
 $R ... --plugin vst3                                 # ... or the built VST3, or --plugin PATH

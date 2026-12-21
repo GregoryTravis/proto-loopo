@@ -209,11 +209,19 @@ public:
 
             auto monoAux = all;
             monoAux.outputBuses.getReference (3) = Set::mono();
-            expect (! p.checkBusesLayoutSupported (monoAux));
+            expect (p.checkBusesLayoutSupported (monoAux));
 
-            auto monoMain = mainOnly;   // main is stereo only (no Mono variants in Logic)
+            auto monoMain = mainOnly;   // Logic's Mono variant
             monoMain.outputBuses.getReference (0) = Set::mono();
-            expect (! p.checkBusesLayoutSupported (monoMain));
+            expect (p.checkBusesLayoutSupported (monoMain));
+
+            auto quadMain = mainOnly;
+            quadMain.outputBuses.getReference (0) = Set::quadraphonic();
+            expect (! p.checkBusesLayoutSupported (quadMain));
+
+            auto noMain = all;
+            noMain.outputBuses.getReference (0) = Set::disabled();
+            expect (! p.checkBusesLayoutSupported (noMain));
 
             auto withInput = mainOnly;
             withInput.inputBuses.add (Set::stereo());
@@ -223,13 +231,35 @@ public:
             expectEquals (p.getTotalNumOutputChannels(), 2 * kNumOutputBuses);
         }
 
-        beginTest ("all 16 buses: each loop lands on its own bus");
+        beginTest ("mono main (Logic's Mono variant) plays the loop mixed to mono");
+        {
+            Loopo2Processor p;
+            using Set = juce::AudioChannelSet;
+            juce::AudioProcessor::BusesLayout monoMain;
+            monoMain.outputBuses.add (Set::mono());
+            for (int i = 1; i < kNumOutputBuses; ++i)
+                monoMain.outputBuses.add (Set::disabled());
+            expect (p.setBusesLayout (monoMain));
+            expectEquals (p.getTotalNumOutputChannels(), 1);
+            p.prepareToPlay (44100.0, 512);
+            p.setLoop (40, makeLoop (0.5f));
+            p.setLoopOutput (40, 3);            // routed to 7-8: off, so it plays on Main
+            juce::AudioBuffer<float> buffer (1, 512);
+            juce::MidiBuffer midi;
+            midi.addEvent (juce::MidiMessage::noteOn (1, 40, (juce::uint8) 100), 0);
+            p.processBlock (buffer, midi);
+            midi.clear();
+            p.processBlock (buffer, midi);
+            expect (buffer.getMagnitude (0, 0, 512) > 0.4f, "the mono main has the loop");
+        }
+
+        beginTest ("all 15 buses: a loop lands on the last bus");
         {
             Loopo2Processor p;
             p.enableAllBuses();
             p.prepareToPlay (44100.0, 512);
             p.setLoop (40, makeLoop (0.5f));
-            p.setLoopOutput (40, 15);
+            p.setLoopOutput (40, kNumOutputBuses - 1);
             juce::AudioBuffer<float> buffer (p.getTotalNumOutputChannels(), 512);
             juce::MidiBuffer midi;
             midi.addEvent (juce::MidiMessage::noteOn (1, 40, (juce::uint8) 100), 0);
@@ -237,27 +267,64 @@ public:
             midi.clear();
             p.processBlock (buffer, midi);
             expect (buffer.getMagnitude (0, 0, 512) == 0.0f, "main silent");
-            expect (buffer.getMagnitude (30, 0, 512) > 0.4f && buffer.getMagnitude (31, 0, 512) > 0.4f, "bus 16 has it");
-            expectEquals ((int) p.getActiveOutputMask(), 0xFFFF, "readout: all 16 outputs");
-            expectEquals (p.getLastBlockChannels(), 32);
+            expect (buffer.getMagnitude (28, 0, 512) > 0.4f && buffer.getMagnitude (29, 0, 512) > 0.4f, "bus 15 has it");
+            expectEquals ((int) p.getActiveOutputMask(), 0x7FFF, "readout: all 15 outputs");
+            expectEquals (p.getLastBlockChannels(), 30);
+        }
+
+        beginTest ("audio stats: load, block size, and position jumps");
+        {
+            struct Head : juce::AudioPlayHead
+            {
+                double ppq = 0.0;
+                juce::Optional<PositionInfo> getPosition() const override
+                {
+                    PositionInfo info;
+                    info.setIsPlaying (true);
+                    info.setPpqPosition (ppq);
+                    info.setBpm (120.0);
+                    return info;
+                }
+            } head;
+
+            Loopo2Processor p;
+            p.prepareToPlay (48000.0, 480);
+            p.setPlayHead (&head);
+            juce::AudioBuffer<float> buffer (p.getTotalNumOutputChannels(), 480);
+            juce::MidiBuffer midi;
+            for (int i = 0; i < 10; ++i)            // 480 samples at 120 bpm, 48k = 0.02 beats
+            {
+                p.processBlock (buffer, midi);
+                head.ppq += 0.02;
+            }
+            auto s = p.takeAudioStats();
+            expectEquals (s.lastBlockSize, 480);
+            expectEquals (s.positionJumps, 0, "steady playback: no jumps");
+            expect (s.peakLoadPercent > 0.0 && s.peakLoadPercent < 100.0);
+            expectEquals (p.takeAudioStats().peakLoadPercent, 0.0, "peak resets when read");
+
+            head.ppq = 50.0;                        // a locate
+            p.processBlock (buffer, midi);
+            expectEquals (p.takeAudioStats().positionJumps, 1);
+            p.setPlayHead (nullptr);
         }
 
         beginTest ("output names and the outputs readout");
         {
             expectEquals (outputBusName (0), juce::String ("Main"));
             expectEquals (outputBusName (1), juce::String ("3-4"));
-            expectEquals (outputBusName (15), juce::String ("31-32"));
+            expectEquals (outputBusName (14), juce::String ("29-30"));
             expectEquals (parseOutputBus ("Main"), 0);
             expectEquals (parseOutputBus ("3-4"), 1);
-            expectEquals (parseOutputBus ("31-32"), 15);
+            expectEquals (parseOutputBus ("29-30"), 14);
             expectEquals (parseOutputBus ("1"), 0);
-            expectEquals (parseOutputBus ("16"), 15);
-            for (auto bad : { "", "0", "17", "4-5", "33-34", "x" })
+            expectEquals (parseOutputBus ("15"), 14);
+            for (auto bad : { "", "0", "16", "4-5", "31-32", "x" })
                 expectEquals (parseOutputBus (bad), -1, juce::String ("rejects '") + bad + "'");
 
             expectEquals (Loopo2Processor::describeOutputs (0), juce::String ("none"));
             expectEquals (Loopo2Processor::describeOutputs (0b101), juce::String ("Main, 5-6"));
-            expect (Loopo2Processor::describeOutputs (0xFFFF).startsWith ("all 16"));
+            expectEquals (Loopo2Processor::describeOutputs (0x7FFF), juce::String ("all 15 (Main, 3-4 ... 29-30)"));
 
             // Main only (Logic's Stereo version, if it disables the rest):
             // the readout says so, and a loop routed to 3-4 plays on Main.

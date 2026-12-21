@@ -7,6 +7,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 
@@ -27,13 +28,19 @@ namespace loopo2
 //   steps too). Steps keep the decoded audio, so redo never needs the file.
 //   Logic's own undo doesn't see these edits.
 class Loopo2Processor : public juce::AudioProcessor,
-                        public juce::ChangeBroadcaster
+                        public juce::ChangeBroadcaster,
+                        private juce::AsyncUpdater
 {
 public:
     static constexpr const char* kGlobalSpeedParamId = "globalSpeed";
     // Advanced: linear instead of cubic interpolation (v1 was linear). Saved
     // with the state; not automatable.
     static constexpr const char* kLinearInterpolationParamId = "linearInterpolation";
+    // Hidden, not automatable: bumped after every user edit so the host sees
+    // a parameter change and marks the project modified. Logic ignores the
+    // "state changed" notice, so without this it didn't ask to save.
+    static constexpr const char* kEditCountParamId = "editCount";
+    static constexpr int kEditCountWrap = 1000;
     static constexpr const char* kPresetExtension = ".loopo2";
     static constexpr int kDefaultFirstNote = 48;   // where a folder starts (same as v1)
 
@@ -79,15 +86,28 @@ public:
     void setLoopOutput (int note, int bus);
     void setLoopSpeed (int note, int speedIndex);
     void clearAllLoops();
-    void clearNotes (const NoteSet&);
-    void setOutputForNotes (const NoteSet&, int bus);        // only notes with a loop
-    void setSpeedForNotes (const NoteSet&, int speedIndex);  // only notes with a loop
-    void moveNotes (const NoteSet&, int delta, MoveMode);
-    void pasteNotesFrom (const SlotArray& source, const NoteSet&, int delta);   // from another instance
+    // The editor's selection before and after an edit. Undo restores
+    // `before`, redo restores `after` (see takeSelectionToRestore).
+    struct SelectionHint
+    {
+        NoteSet before, after;
+    };
+    using OptionalHint = std::optional<SelectionHint>;
+
+    void clearNotes (const NoteSet&, OptionalHint = {});
+    void setOutputForNotes (const NoteSet&, int bus, OptionalHint = {});        // only notes with a loop
+    void setSpeedForNotes (const NoteSet&, int speedIndex, OptionalHint = {});  // only notes with a loop
+    void moveNotes (const NoteSet&, int delta, MoveMode, OptionalHint = {});
+    void pasteNotesFrom (const SlotArray& source, const NoteSet&, int delta, OptionalHint = {});   // from another instance
 
     // Any edit of the slots as one undo step called `name`. Returns false
     // (and records nothing) if the edit changed nothing.
-    bool editSlots (const juce::String& name, const std::function<void (SlotArray&)>& edit);
+    bool editSlots (const juce::String& name, const std::function<void (SlotArray&)>& edit,
+                    OptionalHint = {});
+
+    // After an undo or redo of a step that carried a selection: the
+    // selection to show now (once; the editor takes it).
+    std::optional<NoteSet> takeSelectionToRestore();
 
     // The plugin's undo history. Call from the message thread.
     bool undo();
@@ -133,15 +153,48 @@ public:
     juce::uint32 getActiveOutputMask() const noexcept  { return activeOutputMask.load (std::memory_order_relaxed); }
     int getLastBlockChannels() const noexcept          { return lastBlockChannels.load (std::memory_order_relaxed); }
 
-    // e.g. "Main, 3-4, 5-6" or "all 16 (Main, 3-4 ... 31-32)".
+    // e.g. "Main, 3-4, 5-6" or "all 15 (Main, 3-4 ... 29-30)".
     static juce::String describeOutputs (juce::uint32 mask);
+
+    // Diagnostics for the Advanced panel (glitch hunting). Load = time spent
+    // in processBlock / the block's duration.
+    struct AudioStats
+    {
+        double averageLoadPercent = 0.0;   // smoothed (JUCE's measurer)
+        double peakLoadPercent = 0.0;      // since the last call
+        int overBudgetBlocks = 0;          // blocks that took longer than their duration
+        int lastBlockSize = 0;
+        int positionJumps = 0;             // playing, and the host's position wasn't where the last block ended
+        int stalePositions = 0;            // playing, and the host repeated the last block's position
+    };
+    AudioStats takeAudioStats();   // message thread; resets the peak
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     static BusesProperties createBuses();
 
     void publishTable();          // call with modelLock held
-    void replaceSlots (const SlotArray&);
+    // `fromUserEdit`: tell the host the state changed (so Logic asks to save).
+    // False when the host itself is restoring state.
+    void replaceSlots (const SlotArray&, bool fromUserEdit = true);
+    void notifyHostStateChanged();
+
+    // Global speed and linear interpolation: a GUI change (a gesture) becomes
+    // a step in Loopo2's undo history. Host automation has no gestures, so
+    // it isn't recorded. (Logic's own plug-in undo ignores these.)
+    class ParameterAction;
+    struct GestureRecorder : juce::AudioProcessorParameter::Listener
+    {
+        explicit GestureRecorder (Loopo2Processor& p) : owner (p) {}
+        void parameterValueChanged (int, float) override {}
+        void parameterGestureChanged (int parameterIndex, bool starting) override;
+        Loopo2Processor& owner;
+        std::map<int, float> valueAtGestureStart;   // message thread
+    };
+    GestureRecorder gestureRecorder { *this };
+    std::atomic<bool> applyingParameterUndo { false };
+    void setSelectionToRestore (const NoteSet&);
+    std::optional<NoteSet> selectionToRestore;   // guarded by modelLock
     class SlotsAction;
 
     struct DecodedState
@@ -161,7 +214,18 @@ private:
     juce::AudioProcessorValueTreeState parameters;
     std::atomic<float>* globalSpeedParam = nullptr;
     std::atomic<float>* linearInterpolationParam = nullptr;
+    juce::RangedAudioParameter* editCountParam = nullptr;
+    void bumpEditCount();
+    void handleAsyncUpdate() override;
     std::atomic<juce::uint32> activeOutputMask { 0 };
+    juce::AudioProcessLoadMeasurer loadMeasurer;
+    std::atomic<float> peakLoad { 0.0f };
+    std::atomic<int> lastBlockSize { 0 };
+    std::atomic<int> positionJumps { 0 };
+    std::atomic<int> stalePositions { 0 };
+    double currentSampleRate = 44100.0;          // audio thread (set in prepareToPlay)
+    bool wasPlaying = false;                     // audio thread
+    double expectedPpq = 0.0;                    // audio thread
     std::atomic<int> lastBlockChannels { 0 };
 
     // Model (non-audio threads)
