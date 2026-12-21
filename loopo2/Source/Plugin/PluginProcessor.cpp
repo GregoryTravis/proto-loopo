@@ -47,6 +47,13 @@ Loopo2Processor::Loopo2Processor()
     diagnostics.setInstanceDescription (getName() + ", "
                                         + juce::AudioProcessor::getWrapperTypeDescription (wrapperType));
     diagnostics.addEvent ("created");
+    // For tests and tools that host the plugin and can't press the editor's
+    // Log button: start logging straight away, into this folder.
+    if (const auto dir = juce::SystemStats::getEnvironmentVariable ("LOOPO2_DIAG_LOG_DIR", {}); dir.isNotEmpty())
+    {
+        diagnostics.setFolderForTesting (juce::File (dir));
+        diagnostics.setLogging (true);
+    }
     std::lock_guard<std::mutex> lock (modelLock);
     publishTable();
 }
@@ -110,7 +117,7 @@ juce::String Loopo2Processor::describeOutputs (juce::uint32 mask)
 void Loopo2Processor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     engine.prepare (sampleRate);
-    keyboardState.reset();
+    guiKeys.reset();
     currentSampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
     loadMeasurer.reset (currentSampleRate, juce::jmax (1, samplesPerBlock));
     wasPlaying = false;
@@ -143,17 +150,48 @@ Loopo2Processor::AudioStats Loopo2Processor::takeAudioStats()
     AudioStats s;
     s.averageLoadPercent = loadMeasurer.getLoadAsPercentage();
     s.peakLoadPercent = 100.0 * (double) peakLoad.exchange (0.0f, std::memory_order_relaxed);
+    s.peakLoadEverPercent = 100.0 * (double) peakLoadEver.load (std::memory_order_relaxed);
     s.overBudgetBlocks = loadMeasurer.getXRunCount();
     s.lastBlockSize = lastBlockSize.load (std::memory_order_relaxed);
     s.positionJumps = positionJumps.load (std::memory_order_relaxed);
     s.stalePositions = stalePositions.load (std::memory_order_relaxed);
+    s.positionErrorSamples = (double) lastPositionError.load (std::memory_order_relaxed);
+    s.worstPositionErrorSamples = (double) worstPositionError.load (std::memory_order_relaxed);
+    s.unevenBlocks = unevenBlocks.load (std::memory_order_relaxed);
+    if (const auto v1 = v1Offset.load (std::memory_order_relaxed); ! std::isnan (v1))
+        s.v1OffsetSamples = (double) v1;
     return s;
+}
+
+double Loopo2Processor::v1LoopOffsetSamples (juce::int64 timeInSamples, double ppq, double bpm, double sampleRate) noexcept
+{
+    // As v1 does it, including its whole-sample loop length.
+    const double exactLoop = 4.0 * 60.0 / bpm * sampleRate;
+    if (! std::isfinite (exactLoop) || exactLoop < 1.0 || exactLoop > 1.0e12)
+        return 0.0;
+    const auto v1Loop = (juce::int64) exactLoop;
+    const double v1Phase = (double) (timeInSamples % v1Loop) / (double) v1Loop;
+    const double difference = v1Phase - ppq / 4.0;
+    return (difference - std::round (difference)) * exactLoop;
 }
 
 void Loopo2Processor::releaseResources()
 {
     diagnostics.addEvent ("releaseResources");
     collectGarbage();
+}
+
+void Loopo2Processor::reset()
+{
+    // The AU wrapper calls this for AudioUnitReset. May be the audio thread,
+    // so only count it; the next block's log line carries the count.
+    hostResets.fetch_add (1, std::memory_order_relaxed);
+}
+
+void Loopo2Processor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    bypassedBlocks.fetch_add (1, std::memory_order_relaxed);
+    AudioProcessor::processBlockBypassed (buffer, midi);
 }
 
 void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
@@ -182,10 +220,20 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     }
 
     // Notes clicked on the editor's keys.
-    keyboardState.processNextMidiBuffer (midi, 0, numSamples, true);
+    guiKeys.addEventsTo (midi);
     const int midiEvents = midi.getNumEvents();
+    int noteOns = 0, noteOffs = 0;
+    for (const auto metadata : midi)
+    {
+        const auto m = metadata.getMessage();
+        noteOns += m.isNoteOn() ? 1 : 0;
+        noteOffs += m.isNoteOff() ? 1 : 0;
+    }
     const int staleBefore = engine.getTransport().getStalePositionCount();
     bool jumped = false;
+    bool hasPositionError = false;
+    float positionErrorSamples = 0.0f;
+    std::optional<juce::uint64> hostTimeNs;
 
     TransportInfo transport;
     if (auto* playHead = getPlayHead())
@@ -196,20 +244,25 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
             if (const auto ppq = pos->getPpqPosition())     transport.ppqPosition = *ppq;
             if (const auto t = pos->getTimeInSamples())     transport.timeInSamples = *t;
             if (const auto bpm = pos->getBpm())             transport.bpm = *bpm;
+            if (const auto ht = pos->getHostTimeNs())       hostTimeNs = *ht;
         }
     }
 
-    // Diagnostics: did the host's position jump (not where the last block
-    // ended)? Normal for cycle/loop and locates; otherwise suspicious.
+    // Diagnostics: is the host's position where the last block ended? A big
+    // difference is a jump (normal for cycle and locates); a small one every
+    // block would be heard as distortion.
     if (transport.isPlaying && transport.ppqPosition.has_value())
     {
-        if (wasPlaying && std::abs (*transport.ppqPosition - expectedPpq) > 0.01)
-        {
-            positionJumps.fetch_add (1, std::memory_order_relaxed);
-            jumped = true;
-        }
         const double bpmNow = transport.bpm.value_or (120.0);
-        expectedPpq = *transport.ppqPosition + (double) numSamples * bpmNow / 60.0 / currentSampleRate;
+        const double beatsPerSample = bpmNow / 60.0 / currentSampleRate;
+        if (wasPlaying)
+        {
+            const double errorBeats = *transport.ppqPosition - expectedPpq;
+            jumped = std::abs (errorBeats) > 0.01;
+            hasPositionError = true;
+            positionErrorSamples = (float) juce::jlimit (-1.0e9, 1.0e9, beatsPerSample > 0.0 ? errorBeats / beatsPerSample : 0.0);
+        }
+        expectedPpq = *transport.ppqPosition + (double) numSamples * beatsPerSample;
         wasPlaying = true;
     }
     else
@@ -240,6 +293,24 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     engine.setLinearInterpolation (linearInterpolationParam->load() >= 0.5f);
     engine.process (activeTable, transport, globalSpeed, midi, outputs, numSamples);
     stalePositions.store (engine.getTransport().getStalePositionCount(), std::memory_order_relaxed);
+    const bool wasStale = engine.getTransport().getStalePositionCount() != staleBefore;
+    if (wasStale)
+        jumped = false;     // a repeated position isn't a jump; it's counted as "stuck playhead"
+    if (jumped)
+        positionJumps.fetch_add (1, std::memory_order_relaxed);
+
+    if (hasPositionError && ! jumped && ! wasStale)
+    {
+        const float size = std::abs (positionErrorSamples);
+        lastPositionError.store (positionErrorSamples, std::memory_order_relaxed);
+        if (size > worstPositionError.load (std::memory_order_relaxed))   // only the audio thread writes these
+            worstPositionError.store (size, std::memory_order_relaxed);
+        if (size > (float) kUnevenSamples)
+            unevenBlocks.fetch_add (1, std::memory_order_relaxed);
+    }
+    if (transport.isPlaying && transport.ppqPosition.has_value() && transport.timeInSamples.has_value() && transport.bpm.has_value())
+        v1Offset.store ((float) v1LoopOffsetSamples (*transport.timeInSamples, *transport.ppqPosition, *transport.bpm, currentSampleRate),
+                        std::memory_order_relaxed);
 
     midi.clear();
 
@@ -251,6 +322,8 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         const auto load = (float) (seconds * currentSampleRate / (double) numSamples);
         auto prev = peakLoad.load (std::memory_order_relaxed);
         while (load > prev && ! peakLoad.compare_exchange_weak (prev, load, std::memory_order_relaxed)) {}
+        if (load > peakLoadEver.load (std::memory_order_relaxed))   // only the audio thread writes it
+            peakLoadEver.store (load, std::memory_order_relaxed);
     }
 
     if constexpr (kDiagnosticsCompiledIn)
@@ -271,8 +344,18 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         rec.notesSounding = (std::uint16_t) engine.getNumSounding();
         rec.flags = (std::uint8_t) ((transport.isPlaying ? DiagnosticLog::playing : 0)
                                     | (transport.ppqPosition.has_value() ? DiagnosticLog::hasPpq : 0)
-                                    | (engine.getTransport().getStalePositionCount() != staleBefore ? DiagnosticLog::stale : 0)
-                                    | (jumped ? DiagnosticLog::jump : 0));
+                                    | (wasStale ? DiagnosticLog::stale : 0)
+                                    | (jumped ? DiagnosticLog::jump : 0)
+                                    | (engine.getTransport().usedHostPosition() ? 0 : DiagnosticLog::freeRun)
+                                    | (hostTimeNs.has_value() ? DiagnosticLog::hasHostTime : 0));
+        rec.noteOns = (std::uint8_t) juce::jmin (255, noteOns);
+        rec.noteOffs = (std::uint8_t) juce::jmin (255, noteOffs);
+        rec.resets = (std::uint8_t) juce::jmin (255, hostResets.exchange (0, std::memory_order_relaxed));
+        rec.bypassedBlocks = (std::uint8_t) juce::jmin (255, bypassedBlocks.exchange (0, std::memory_order_relaxed));
+        rec.hasPositionError = hasPositionError;
+        rec.positionErrorSamples = positionErrorSamples;
+        rec.engineBeat = engine.getTransport().getBlockStartBeat();
+        rec.hostTimeNs = (std::int64_t) hostTimeNs.value_or (0);
         diagnostics.recordBlock (rec);
     }
 }
@@ -880,13 +963,21 @@ void Loopo2Processor::setStateInformation (const void* data, int sizeInBytes)
 
     // The host is restoring a whole state (project load, Logic's settings
     // menu): it starts a fresh undo history.
+    // (The parameters stay outside undoLock: JUCE calls parameter listeners
+    // with its own lock held, and ours take undoLock.)
     applyDecodedParams (*decoded);
     {
-        std::lock_guard<std::mutex> lock (modelLock);
-        presetName = decoded->presetName;
+        // One step: an edit or undo on another thread (a file finishing
+        // loading, say) lands before or after both, never in between, where
+        // it would change the new loops and then lose its undo step.
+        std::lock_guard<std::recursive_mutex> undoGuard (undoLock);
+        {
+            std::lock_guard<std::mutex> lock (modelLock);
+            presetName = decoded->presetName;
+        }
+        replaceSlots (decoded->slots, false);
+        clearUndoHistory();
     }
-    replaceSlots (decoded->slots, false);
-    clearUndoHistory();
     reportDecoded (*decoded);
 }
 

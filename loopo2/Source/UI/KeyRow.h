@@ -47,6 +47,10 @@ public:
     static constexpr const char* kDragDescription = "loopo2-notes";
 
     KeyRow (Loopo2Processor& processor, RowHost& host, int note);
+    // Releases the key if the mouse is still holding it: the window can close
+    // mid-click (Logic closing the plug-in window, a track being deleted),
+    // and then mouseUp never comes and the note would sound for ever.
+    ~KeyRow() override;
 
     int getNote() const noexcept { return note; }
 

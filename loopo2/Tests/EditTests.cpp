@@ -4,6 +4,9 @@
 #include "Plugin/PluginProcessor.h"
 #include "UI/PluginEditor.h"
 
+#include <atomic>
+#include <thread>
+
 using namespace loopo2;
 
 namespace
@@ -496,6 +499,99 @@ public:
             expectEquals (picture (a.getSlots(), 40, 2), juce::String ("x y"), "source untouched");
             b.undo();
             expectEquals (picture (b.getSlots(), 60, 3), juce::String ("p q r"));
+        }
+
+        beginTest ("editor: closing the window while a key is held releases the note");
+        {
+            // Logic can close the plug-in window mid-click; mouseUp then never comes.
+            Loopo2Processor p;
+            p.prepareToPlay (44100.0, 256);
+            p.setLoop (60, namedLoop ("held"));
+            std::unique_ptr<Loopo2Editor> ed (dynamic_cast<Loopo2Editor*> (p.createEditor()));
+            auto& row = ed->rowForTesting (60);
+            const juce::MouseEvent press (juce::Desktop::getInstance().getMainMouseSource(), { 5.0f, 5.0f },
+                                          juce::ModifierKeys::leftButtonModifier, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                          &row, &row, juce::Time::getCurrentTime(), { 5.0f, 5.0f },
+                                          juce::Time::getCurrentTime(), 1, false);
+            row.mouseDown (press);
+            juce::AudioBuffer<float> buffer (p.getTotalNumOutputChannels(), 256);
+            juce::MidiBuffer midi;
+            p.processBlock (buffer, midi);
+            expect (p.getEngine().isNoteSounding (60), "the key plays the note");
+
+            ed.reset();                                  // window closed, button still down
+            for (int i = 0; i < 40; ++i)                 // well past the release fade
+            {
+                midi.clear();
+                p.processBlock (buffer, midi);
+            }
+            expect (! p.getEngine().isNoteSounding (60), "the note was released");
+        }
+
+        beginTest ("GUI keys: on, off, quick click, re-press, reset");
+        {
+            GuiKeys keys;
+            const auto next = [&keys]
+            {
+                juce::MidiBuffer midi;
+                keys.addEventsTo (midi);
+                juce::String s;
+                for (const auto metadata : midi)
+                {
+                    const auto m = metadata.getMessage();
+                    s << (m.isNoteOn() ? "+" : "-") << m.getNoteNumber() << " ";
+                }
+                return s.trim();
+            };
+            expectEquals (next(), juce::String());
+            keys.noteOn (60); keys.noteOn (127);
+            expectEquals (next(), juce::String ("+60 +127"));
+            expectEquals (next(), juce::String());
+            keys.noteOff (60); keys.noteOff (127);
+            expectEquals (next(), juce::String ("-60 -127"));
+
+            keys.noteOn (0); keys.noteOff (0);              // shorter than a block
+            expectEquals (next(), juce::String ("+0"));
+            expectEquals (next(), juce::String ("-0"));
+            expectEquals (next(), juce::String());
+
+            keys.noteOn (64);
+            next();
+            keys.noteOff (64); keys.noteOn (64);            // re-pressed within a block
+            expectEquals (next(), juce::String ("-64 +64"));
+            keys.reset();                                   // engine re-prepared, key still down
+            expectEquals (next(), juce::String());
+            keys.noteOff (64);
+            expectEquals (next(), juce::String());
+        }
+
+        beginTest ("an edit during a state load never loses its undo step");
+        {
+            Loopo2Processor source;
+            source.setLoop (40, namedLoop ("restored"));
+            juce::MemoryBlock state;
+            source.getStateInformation (state);
+
+            Loopo2Processor p;
+            int lost = 0;
+            for (int round = 0; round < 2000; ++round)
+            {
+                p.setLoop (50, nullptr);
+                std::atomic<bool> go { false };
+                std::thread edit ([&]
+                {
+                    while (! go) {}
+                    for (int spin = 0; spin < round % 200; ++spin)
+                        juce::Thread::yield();
+                    p.setLoop (50, source.getSlot (40).sample);
+                });
+                go = true;
+                p.setStateInformation (state.getData(), (int) state.getSize());
+                edit.join();
+                if (p.getSlot (50).sample != nullptr && ! p.canUndo())
+                    ++lost;
+            }
+            expectEquals (lost, 0);
         }
 
         beginTest ("editor: dragging out exports loops whose file is gone");

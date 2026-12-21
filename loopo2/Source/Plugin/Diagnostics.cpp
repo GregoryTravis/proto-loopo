@@ -1,5 +1,7 @@
 #include "Diagnostics.h"
 
+#include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace loopo2
@@ -27,14 +29,52 @@ private:
 };
 
 //==============================================================================
+namespace
+{
+    // Every DiagnosticLog alive in this process, for setLoggingForAll.
+    std::mutex& registryLock()                    { static std::mutex m; return m; }
+    std::vector<DiagnosticLog*>& registry()       { static std::vector<DiagnosticLog*> r; return r; }
+}
+
 DiagnosticLog::DiagnosticLog()
     : slots (std::make_unique<Slot[]> ((size_t) kCapacity))
 {
+    std::lock_guard<std::mutex> lock (registryLock());
+    registry().push_back (this);
 }
 
 DiagnosticLog::~DiagnosticLog()
 {
+    {
+        std::lock_guard<std::mutex> lock (registryLock());
+        auto& r = registry();
+        r.erase (std::remove (r.begin(), r.end(), this), r.end());
+    }
     setLogging (false);
+}
+
+bool DiagnosticLog::setLoggingForAll (bool shouldLog)
+{
+    // Instances are created and destroyed on the message thread, which is
+    // also the only caller, so the list can't change under us.
+    std::vector<DiagnosticLog*> all;
+    {
+        std::lock_guard<std::mutex> lock (registryLock());
+        all = registry();
+    }
+    bool ok = true;
+    for (auto* log : all)
+        ok = log->setLogging (shouldLog) && ok;
+    return ok;
+}
+
+bool DiagnosticLog::isAnyLogging()
+{
+    std::lock_guard<std::mutex> lock (registryLock());
+    for (auto* log : registry())
+        if (log->isLogging())
+            return true;
+    return false;
 }
 
 std::uint32_t DiagnosticLog::currentThreadTag() noexcept
@@ -201,13 +241,26 @@ void DiagnosticLog::writeHeader (juce::OutputStream& out)
       << "# Starts with the history still in memory (up to " << kCapacity << " blocks).\n"
       << "# B lines, one per processBlock: time (local, ms), gap_ms (since the previous block's start),\n"
       << "#   dur_us (time inside processBlock), load_pct (dur / block duration), samples, playing,\n"
-      << "#   ppq (beat position), sample_time, bpm, midi (events this block), notes (sounding),\n"
-      << "#   peak (largest output sample), thread (T1, T2... in order seen), flags:\n"
+      << "#   ppq (host beat position), sample_time (host timeline sample), bpm, midi (events this block),\n"
+      << "#   notes (sounding), peak (largest output sample),\n"
+      << "#   pos_err_smp: host ppq minus where the previous block ended, in samples (playing blocks only;\n"
+      << "#     0 = perfectly continuous; a steady non-zero value every block = position jitter = distortion),\n"
+      << "#   src: H = this block's position was taken from the host, F = free-run / carried on,\n"
+      << "#   engine_beat: the beat Loopo2 actually started the block at,\n"
+      << "#   host_dt_ms: host render timestamp minus the previous block's (empty if the host gives none);\n"
+      << "#     normally equals the previous block's length,\n"
+      << "#   note_on, note_off: counts in this block's MIDI,\n"
+      << "#   thread (T1, T2... in order seen), flags:\n"
       << "#   SLOW load over 100%, GAP gap over 3x the previous block's duration and 20 ms,\n"
-      << "#   STALE host repeated its position, JUMP position not where the last block ended,\n"
-      << "#   THREAD a different host thread than the previous block.\n"
+      << "#   STALE host said playing but repeated its position (Loopo2 carried on),\n"
+      << "#   JUMP position not where the last block ended (by more than 0.01 beat; cycle and locate do this),\n"
+      << "#   DRIFT a smaller position error (over 0.02 sample), HOSTSKIP host_dt over 1.5x the previous block,\n"
+      << "#   THREAD a different host thread than the previous block, SIZE block size changed,\n"
+      << "#   RESET the host called reset since the previous block, BYPASS it ran us bypassed in between,\n"
+      << "#   PLAY / STOP the playing flag changed.\n"
       << "# E lines: time, event text.\n"
-      << "kind,time,gap_ms,dur_us,load_pct,samples,playing,ppq,sample_time,bpm,midi,notes,peak,thread,flags\n";
+      << "kind,time,gap_ms,dur_us,load_pct,samples,playing,ppq,sample_time,bpm,midi,notes,peak,"
+         "pos_err_smp,src,engine_beat,host_dt_ms,note_on,note_off,thread,flags\n";
     out.writeText (h, false, false, nullptr);
     bytesWritten += h.getNumBytesAsUTF8();
 }
@@ -222,7 +275,7 @@ juce::String DiagnosticLog::formatBlock (const Block& b, const Block* previous)
     const double blockSeconds = sr > 0.0 && b.numSamples > 0 ? (double) b.numSamples / sr : 0.0;
     const double loadPct = blockSeconds > 0.0 ? 100.0 * (double) b.durationMicros * 1.0e-6 / blockSeconds : 0.0;
 
-    juce::String gap, flags;
+    juce::String gap, flags, hostDt;
     if (previous != nullptr)
     {
         const double gapMs = juce::Time::highResolutionTicksToSeconds (b.startTicks - previous->startTicks) * 1000.0;
@@ -230,17 +283,34 @@ juce::String DiagnosticLog::formatBlock (const Block& b, const Block* previous)
         const double prevMs = sr > 0.0 ? 1000.0 * (double) previous->numSamples / sr : 0.0;
         if (gapMs > 3.0 * prevMs && gapMs > 20.0)  flags << "GAP ";
         if (previous->thread != b.thread)           flags << "THREAD ";
+        if (previous->numSamples != b.numSamples)   flags << "SIZE ";
+        if ((previous->flags & Flags::playing) != (b.flags & Flags::playing))
+            flags << ((b.flags & Flags::playing) ? "PLAY " : "STOP ");
+        if ((b.flags & Flags::hasHostTime) && (previous->flags & Flags::hasHostTime))
+        {
+            const double dtMs = (double) (b.hostTimeNs - previous->hostTimeNs) * 1.0e-6;
+            hostDt = juce::String (dtMs, 3);
+            if (dtMs > 1.5 * prevMs + 1.0)          flags << "HOSTSKIP ";
+        }
     }
     if (loadPct > 100.0)                    flags << "SLOW ";
     if (b.flags & Flags::stale)             flags << "STALE ";
     if (b.flags & Flags::jump)              flags << "JUMP ";
+    else if (b.hasPositionError && ! (b.flags & Flags::stale) && std::abs (b.positionErrorSamples) > 0.02f)
+                                            flags << "DRIFT ";
+    if (b.resets > 0)                       flags << "RESET ";
+    if (b.bypassedBlocks > 0)               flags << "BYPASS ";
 
     juce::String line;
     line << "B," << wallClock (b.startTicks) << ',' << gap << ',' << juce::String (b.durationMicros, 1) << ','
          << juce::String (loadPct, 2) << ',' << b.numSamples << ',' << ((b.flags & Flags::playing) ? 1 : 0) << ','
-         << ((b.flags & Flags::hasPpq) ? juce::String (b.ppq, 4) : juce::String()) << ',' << b.timeInSamples << ','
+         << ((b.flags & Flags::hasPpq) ? juce::String (b.ppq, 9) : juce::String()) << ',' << b.timeInSamples << ','
          << juce::String (b.bpm, 2) << ',' << (int) b.midiEvents << ',' << (int) b.notesSounding << ','
-         << juce::String (b.peak, 3) << ",T" << threadIt->second << ',' << flags.trimEnd() << '\n';
+         << juce::String (b.peak, 3) << ','
+         << (b.hasPositionError ? juce::String (b.positionErrorSamples, 3) : juce::String()) << ','
+         << ((b.flags & Flags::freeRun) ? 'F' : 'H') << ',' << juce::String (b.engineBeat, 9) << ',' << hostDt << ','
+         << (int) b.noteOns << ',' << (int) b.noteOffs
+         << ",T" << threadIt->second << ',' << flags.trimEnd() << '\n';
     return line;
 }
 

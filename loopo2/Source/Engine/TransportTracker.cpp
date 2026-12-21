@@ -23,7 +23,6 @@ void TransportTracker::reset()
     blockStartBeat = 0.0;
     freeRunBeat = 0.0;
     haveLastHostPosition = false;
-    lastHostTime.reset();
     beatsPerSample = bpm / 60.0 / sampleRate;
 }
 
@@ -37,31 +36,39 @@ void TransportTracker::beginBlock (const TransportInfo& info, int numSamples)
     double start = freeRunBeat;
 
     bool hostPositionUsed = false;
+    bool snapped = false;
     if (info.isPlaying)
     {
         if (info.ppqPosition.has_value() && isUsableBeat (*info.ppqPosition))
         {
             const double ppq = *info.ppqPosition;
-            // Same ppq as last block, but time moved on (or there's no time):
-            // stale. The same ppq *and* time is a re-render of the same range,
-            // which should give the same audio, so that still snaps.
+            // Same ppq as the last block: the host's position is stale. Carry
+            // on from where the last block ended; snapping would replay the
+            // same slice over and over. This holds whatever the host's sample
+            // time says: a frozen playhead repeats its sample time too (JUCE's
+            // AU wrapper takes timeInSamples from the same transport callback
+            // as ppq, not from the render timestamp), and v1 carried on
+            // whenever its position input hadn't changed.
             const bool samePpq = haveLastHostPosition && juce::exactlyEqual (ppq, lastHostPpq);   // exact: a real host repeat
-            const bool timeMoved = ! info.timeInSamples.has_value() || ! lastHostTime.has_value()
-                                   || *info.timeInSamples != *lastHostTime;
-            if (samePpq && timeMoved && numSamples > 0)
+            if (samePpq && numSamples > 0)
                 ++stalePositions;          // start stays at freeRunBeat: carry on
             else
+            {
                 start = ppq;
+                snapped = true;
+            }
             haveLastHostPosition = true;
             lastHostPpq = ppq;
-            lastHostTime = info.timeInSamples;
             hostPositionUsed = true;
         }
         else if (info.timeInSamples.has_value())
         {
             const auto fromSamples = (double) *info.timeInSamples * beatsPerSample;
             if (isUsableBeat (fromSamples))
+            {
                 start = fromSamples;
+                snapped = true;
+            }
         }
     }
 
@@ -69,6 +76,7 @@ void TransportTracker::beginBlock (const TransportInfo& info, int numSamples)
         haveLastHostPosition = false;
 
     blockStartBeat = start;
+    snappedToHost = snapped;
     freeRunBeat = start + (double) juce::jmax (0, numSamples) * beatsPerSample;
 
     // Keep free-running positions from growing without bound (precision).

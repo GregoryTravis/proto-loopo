@@ -53,6 +53,7 @@ public:
     bool isUndoEnabledForTesting() const                 { return undoButton.isEnabled(); }
     void refreshForTesting()                             { refreshAll(); }
     void timerTickForTesting()                           { timerCallback(); }
+    KeyRow& rowForTesting (int note)                     { return *rows[(size_t) note]; }
 
 protected:
     bool shouldDropFilesWhenDraggedExternally (const juce::DragAndDropTarget::SourceDetails&,
@@ -111,6 +112,7 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> linearInterpolationAttachment;
     juce::Label outputsReadout;   // which outputs the host gives us (diagnostic)
     juce::Label loadReadout;      // audio load etc. (diagnostic)
+    juce::Label positionReadout;  // host beat position vs sample count (diagnostic)
     juce::ToggleButton logButton { "Log to /tmp/loopo2-logs" };   // Diagnostics.h
     juce::Label logFileLabel;
     void updateLogControls();

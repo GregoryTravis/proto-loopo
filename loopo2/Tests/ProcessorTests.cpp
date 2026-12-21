@@ -301,12 +301,49 @@ public:
             expectEquals (s.lastBlockSize, 480);
             expectEquals (s.positionJumps, 0, "steady playback: no jumps");
             expect (s.peakLoadPercent > 0.0 && s.peakLoadPercent < 100.0);
-            expectEquals (p.takeAudioStats().peakLoadPercent, 0.0, "peak resets when read");
+            const auto again = p.takeAudioStats();
+            expectEquals (again.peakLoadPercent, 0.0, "peak resets when read");
+            expect (again.peakLoadEverPercent > 0.0 && again.peakLoadEverPercent >= s.peakLoadPercent,
+                    "the all-time peak doesn't");
+
+            expect (s.worstPositionErrorSamples < 0.001, "steady playback: beat matches the sample count");
+            expectEquals (s.unevenBlocks, 0);
+            expect (! s.v1OffsetSamples.has_value(), "no sample time from this host");
+
+            head.ppq += 2.0 / 24000.0;              // 2 samples late (24000 per beat)
+            p.processBlock (buffer, midi);
+            s = p.takeAudioStats();
+            expectWithinAbsoluteError (s.positionErrorSamples, 2.0, 0.001);
+            expectEquals (s.unevenBlocks, 1);
+            expectEquals (s.positionJumps, 0);
+            head.ppq += 0.02;
+            p.processBlock (buffer, midi);
+            s = p.takeAudioStats();
+            expectWithinAbsoluteError (s.positionErrorSamples, 0.0, 0.001);
+            expectWithinAbsoluteError (s.worstPositionErrorSamples, 2.0, 0.001, "the worst stays");
+            expectEquals (s.unevenBlocks, 1);
 
             head.ppq = 50.0;                        // a locate
             p.processBlock (buffer, midi);
-            expectEquals (p.takeAudioStats().positionJumps, 1);
+            s = p.takeAudioStats();
+            expectEquals (s.positionJumps, 1);
+            expectWithinAbsoluteError (s.worstPositionErrorSamples, 2.0, 0.001, "a jump isn't a step error");
             p.setPlayHead (nullptr);
+        }
+
+        beginTest ("v1 offset: where v1 would be in the loop");
+        {
+            const auto offset = Loopo2Processor::v1LoopOffsetSamples;
+            // 120 bpm at 48k: 24000 samples a beat, constant tempo: the same place.
+            expectWithinAbsoluteError (offset (24000 * 37, 37.0, 120.0, 48000.0), 0.0, 0.001);
+            expectWithinAbsoluteError (offset (-24000, -1.0, 120.0, 48000.0), 0.0, 0.001);
+            // Bars 1-4 at 120, then 100 bpm: at bar 5 (beat 16) v1 is mid-loop,
+            // however playback got there: 384000 % 115200 = 38400.
+            expectWithinAbsoluteError (offset (24000 * 16, 16.0, 100.0, 48000.0), 38400.0, 0.001);
+            // Constant 117 bpm at 44.1k: a loop isn't a whole number of samples,
+            // so v1 creeps ahead: about half a sample per loop.
+            const double loop = 4.0 * 60.0 / 117.0 * 44100.0;
+            expectWithinAbsoluteError (offset ((juce::int64) std::llround (loop * 100.0), 400.0, 117.0, 44100.0), 53.8, 1.0);
         }
 
         beginTest ("output names and the outputs readout");

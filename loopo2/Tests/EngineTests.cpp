@@ -239,10 +239,22 @@ public:
             out = rig.render (480, info);
             expectWithinAbsoluteError ((double) out.getSample (0, 0), frac (20.0 / 4.0), 1e-4, "snaps");
 
-            // Same position and same time: a re-render of the same range gives the same audio.
+            // Same position AND same sample time, which is what a frozen
+            // playhead reports (both come from the same host callback): that
+            // must carry on too, or the block repeats for as long as it lasts.
             auto again = rig.render (480, info);
-            expectWithinAbsoluteError ((double) again.getSample (0, 0), frac (20.0 / 4.0), 1e-4, "re-render");
-            expectEquals (rig.engine.getTransport().getStalePositionCount(), 2);
+            expectWithinAbsoluteError ((double) again.getSample (0, 0),
+                                       frac ((20.0 + 480 * kBeatsPerSample) / 4.0), 1e-4, "frozen position and time");
+            again = rig.render (480, info);
+            expectWithinAbsoluteError ((double) again.getSample (0, 0),
+                                       frac ((20.0 + 960 * kBeatsPerSample) / 4.0), 1e-4, "still frozen");
+            expectEquals (rig.engine.getTransport().getStalePositionCount(), 4);
+
+            // When the host moves again, snap to it.
+            info.ppqPosition = 30.0;
+            info.timeInSamples = 9000;
+            out = rig.render (480, info);
+            expectWithinAbsoluteError ((double) out.getSample (0, 0), frac (30.0 / 4.0), 1e-4, "snaps again");
         }
 
         beginTest ("bad host values don't break playback");

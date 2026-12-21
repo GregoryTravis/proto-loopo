@@ -44,6 +44,8 @@ public:
         hasPpq   = 2,
         stale    = 4,    // host repeated the last block's position (see TransportTracker)
         jump     = 8,    // playing, and the position wasn't where the last block ended
+        freeRun  = 16,   // the engine did not take this block's position from the host
+        hasHostTime = 32,
     };
 
     // What the audio thread records for each block.
@@ -60,6 +62,14 @@ public:
         std::uint16_t midiEvents = 0;
         std::uint16_t notesSounding = 0;
         std::uint8_t flags = 0;
+        // Added for the glitch hunt:
+        std::uint8_t noteOns = 0, noteOffs = 0;   // in this block's MIDI (capped at 255)
+        std::uint8_t resets = 0;                  // host reset() calls since the previous block
+        std::uint8_t bypassedBlocks = 0;          // blocks the host ran bypassed since the previous block
+        bool hasPositionError = false;
+        float positionErrorSamples = 0.0f;        // host ppq minus where the last block ended, in samples
+        double engineBeat = 0.0;                  // the beat the engine actually started this block at
+        std::int64_t hostTimeNs = 0;              // the render timestamp's host time
     };
 
     DiagnosticLog();
@@ -74,6 +84,13 @@ public:
     void setSampleRate (double sr) noexcept       { sampleRate.store (sr, std::memory_order_relaxed); }
     void setTrackName (const juce::String& name);
     void setInstanceDescription (const juce::String& d);   // e.g. "Loopo2 1.0.0, AU"
+
+    // Message thread. Every instance in this process (in Logic: every Loopo2
+    // on every track; they all live in one helper process), so one click
+    // captures the track that glitched even if its window isn't the open one.
+    // Returns false if any file couldn't be created.
+    static bool setLoggingForAll (bool shouldLog);
+    static bool isAnyLogging();
 
     // Message thread.
     bool setLogging (bool shouldLog);              // false if the file couldn't be created

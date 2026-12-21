@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Diagnostics.h"
+#include "GuiKeys.h"
 #include "Engine/LoopEngine.h"
 #include "Engine/SlotEdits.h"
 #include "Plugin/PluginState.h"
@@ -8,6 +9,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -70,6 +72,10 @@ public:
     void releaseResources() override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
+    // Neither changes what Loopo2 does (the default behaviour is kept); they
+    // are only counted for the diagnostic log.
+    void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void reset() override;
 
     bool hasEditor() const override                           { return true; }
     juce::AudioProcessorEditor* createEditor() override;
@@ -150,7 +156,7 @@ public:
     static juce::Array<juce::File> getAudioFilesInFolder (const juce::File& folder);
 
     juce::AudioProcessorValueTreeState& getParameters() noexcept  { return parameters; }
-    juce::MidiKeyboardState& getKeyboardState() noexcept          { return keyboardState; }
+    GuiKeys& getGuiKeys() noexcept                                { return guiKeys; }
     const LoopEngine& getEngine() const noexcept                  { return engine; }
 
     // What the host actually gives us, as seen by the audio thread (for the
@@ -169,12 +175,25 @@ public:
     {
         double averageLoadPercent = 0.0;   // smoothed (JUCE's measurer)
         double peakLoadPercent = 0.0;      // since the last call
+        double peakLoadEverPercent = 0.0;  // since the plugin was created
         int overBudgetBlocks = 0;          // blocks that took longer than their duration
         int lastBlockSize = 0;
         int positionJumps = 0;             // playing, and the host's position wasn't where the last block ended
         int stalePositions = 0;            // playing, and the host repeated the last block's position
+        // The host's beat position checked against the sample count, while
+        // playing. Jumps and repeated positions aren't included.
+        double positionErrorSamples = 0.0;       // last block: ppq minus where the previous block ended
+        double worstPositionErrorSamples = 0.0;  // largest (absolute) since the plugin was created
+        int unevenBlocks = 0;                    // blocks off by more than kUnevenSamples
+        // Where v1 would be in a 4-beat loop (from the host's sample time and
+        // tempo), minus where the beat position is. Empty until known.
+        std::optional<double> v1OffsetSamples;
     };
     AudioStats takeAudioStats();   // message thread; resets the peak
+    static constexpr double kUnevenSamples = 0.02;
+
+    // v1's loop position minus v2's, in samples, the short way round the loop.
+    static double v1LoopOffsetSamples (juce::int64 timeInSamples, double ppq, double bpm, double sampleRate) noexcept;
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
@@ -226,10 +245,15 @@ private:
     void handleAsyncUpdate() override;
     std::atomic<juce::uint32> activeOutputMask { 0 };
     juce::AudioProcessLoadMeasurer loadMeasurer;
-    std::atomic<float> peakLoad { 0.0f };
+    std::atomic<float> peakLoad { 0.0f };        // reset by takeAudioStats
+    std::atomic<float> peakLoadEver { 0.0f };    // never reset: still there when you look after a glitch
     std::atomic<int> lastBlockSize { 0 };
     std::atomic<int> positionJumps { 0 };
     std::atomic<int> stalePositions { 0 };
+    std::atomic<float> lastPositionError { 0.0f }, worstPositionError { 0.0f };
+    std::atomic<int> unevenBlocks { 0 };
+    std::atomic<float> v1Offset { std::numeric_limits<float>::quiet_NaN() };
+    std::atomic<int> hostResets { 0 }, bypassedBlocks { 0 };   // since the last processBlock
     DiagnosticLog diagnostics;
     double currentSampleRate = 44100.0;          // audio thread (set in prepareToPlay)
     bool wasPlaying = false;                     // audio thread
@@ -251,7 +275,7 @@ private:
     std::mutex garbageLock;                                 // one consumer at a time
 
     LoopEngine engine;
-    juce::MidiKeyboardState keyboardState;                  // notes played on the GUI keys
+    GuiKeys guiKeys;                                        // notes played on the GUI keys
     juce::ThreadPool loader { 1 };
 
     mutable std::recursive_mutex undoLock;

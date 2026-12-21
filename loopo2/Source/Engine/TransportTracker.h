@@ -29,11 +29,11 @@ struct TransportInfo
 // - Playing, only timeInSamples    -> convert at the current tempo.
 // - Stopped / no position          -> free-run from where we were, at the last
 //                                     known tempo, so held notes keep looping.
-// - Playing, but ppq hasn't moved since the last block while the sample time
-//   has (or there's no sample time) -> the host's position is stale: carry on
-//   from where the last block ended. Snapping would replay the same block
-//   over and over (a stuck, buzzing note). v1 used the render timestamp, which
-//   always moves, so it never hit this. Counted in getStalePositionCount().
+// - Playing, but ppq is exactly what it was for the last block -> the host's
+//   position is stale: carry on from where the last block ended. Snapping
+//   would replay the same block over and over (a stuck, buzzing note). v1
+//   free-ran whenever its position input hadn't changed, so it never hit
+//   this. Counted in getStalePositionCount().
 class TransportTracker
 {
 public:
@@ -48,6 +48,9 @@ public:
     double getBlockStartBeat() const noexcept  { return blockStartBeat; }
     double getBeatsPerSample() const noexcept  { return beatsPerSample; }
     double getBpm() const noexcept             { return bpm; }
+    // True if the last block took its position from the host (false: it
+    // free-ran or carried on).
+    bool usedHostPosition() const noexcept     { return snappedToHost; }
     // Blocks where the host said "playing" but repeated the last position.
     int getStalePositionCount() const noexcept { return stalePositions; }
 
@@ -61,8 +64,8 @@ private:
     // The last block's host position, to spot a repeated (stale) one.
     bool haveLastHostPosition = false;
     double lastHostPpq = 0.0;
-    std::optional<juce::int64> lastHostTime;
     int stalePositions = 0;
+    bool snappedToHost = false;
 };
 
 } // namespace loopo2

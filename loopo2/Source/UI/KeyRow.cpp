@@ -207,13 +207,19 @@ void KeyRow::layoutNameArea()
     repaint();
 }
 
+KeyRow::~KeyRow()
+{
+    if (keyHeld)
+        processor.getGuiKeys().noteOff (note);
+}
+
 void KeyRow::mouseDown (const juce::MouseEvent& e)
 {
     dragStarted = false;
     if (e.x < kKeyWidth)
     {
         keyHeld = true;
-        processor.getKeyboardState().noteOn (1, note, 0.8f);
+        processor.getGuiKeys().noteOn (note);
     }
     host.rowMouseDown (note, e.mods);
 }
@@ -223,7 +229,7 @@ void KeyRow::mouseUp (const juce::MouseEvent& e)
     if (keyHeld)
     {
         keyHeld = false;
-        processor.getKeyboardState().noteOff (1, note, 0.0f);
+        processor.getGuiKeys().noteOff (note);
     }
     if (! dragStarted)
         host.rowClicked (note, e.mods);

@@ -158,6 +158,86 @@ public:
             p.getDiagnostics().setLogging (false);
         }
 
+        beginTest ("small position errors are visible: pos_err_smp and DRIFT");
+        {
+            // A host whose position is one sample off every block: audible as
+            // distortion, and far below the JUMP threshold.
+            Loopo2Processor p;
+            p.getDiagnostics().setFolderForTesting (dir);
+            p.prepareToPlay (44100.0, 256);
+            struct Head : juce::AudioPlayHead
+            {
+                juce::Optional<PositionInfo> getPosition() const override
+                {
+                    PositionInfo i;
+                    i.setIsPlaying (true);
+                    i.setBpm (120.0);
+                    i.setPpqPosition (ppq);
+                    i.setTimeInSamples ((juce::int64) samples);
+                    i.setHostTimeNs (hostNs);
+                    return i;
+                }
+                double ppq = 0.0, samples = 0.0;
+                juce::uint64 hostNs = 1000000;
+            } head;
+            p.setPlayHead (&head);
+            juce::AudioBuffer<float> buffer (p.getTotalNumOutputChannels(), 256);
+            juce::MidiBuffer midi;
+            const double beatsPerSample = 120.0 / 60.0 / 44100.0;
+            for (int i = 0; i < 6; ++i)
+            {
+                const double error = i == 3 ? 1.0 : 0.0;            // block 3: one sample late
+                head.samples = i * 256.0;
+                head.ppq = (head.samples + error) * beatsPerSample;
+                head.hostNs = (juce::uint64) (1000000 + (i + (i == 5 ? 4 : 0)) * 256.0 / 44100.0 * 1.0e9);   // block 5: host time skips
+                if (i == 4) { p.reset(); p.processBlockBypassed (buffer, midi); }
+                midi.clear();
+                if (i == 2) midi.addEvent (juce::MidiMessage::noteOff (1, 48), 0);
+                p.processBlock (buffer, midi);
+            }
+            p.setPlayHead (nullptr);
+            expect (p.getDiagnostics().setLogging (true));
+            p.getDiagnostics().flushForTesting();
+            const auto file = p.getDiagnostics().getLogFile();
+            const auto b = linesStarting (file, "B,");
+            expectEquals (b.size(), 6);
+            const auto header = linesStarting (file, "kind,");
+            expectEquals (header.size(), 1);
+            const auto columns = juce::StringArray::fromTokens (header[0], ",", "");
+            auto field = [&] (int line, const char* name)
+            {
+                return juce::StringArray::fromTokens (b[line], ",", "")[columns.indexOf (name)];
+            };
+            expectEquals (field (1, "pos_err_smp"), juce::String ("0.000"));
+            expect (! field (1, "flags").contains ("DRIFT"), b[1]);
+            expectEquals (field (3, "pos_err_smp"), juce::String ("1.000"));
+            expect (field (3, "flags").contains ("DRIFT") && ! field (3, "flags").contains ("JUMP"), b[3]);
+            expectEquals (field (4, "pos_err_smp"), juce::String ("-1.000"), "and back");
+            expect (field (4, "flags").contains ("RESET") && field (4, "flags").contains ("BYPASS"), b[4]);
+            expect (field (5, "flags").contains ("HOSTSKIP"), b[5]);
+            expect (! field (4, "flags").contains ("HOSTSKIP"), b[4]);
+            expectEquals (field (2, "note_off"), juce::String ("1"));
+            expectEquals (field (1, "src"), juce::String ("H"));
+            expectWithinAbsoluteError (field (3, "engine_beat").getDoubleValue(), 769.0 * beatsPerSample, 1e-8);
+            // ppq is written precisely enough to see one sample (0.0000454 beat).
+            expectWithinAbsoluteError (field (3, "ppq").getDoubleValue(), 769.0 * beatsPerSample, 1e-8);
+            p.getDiagnostics().setLogging (false);
+        }
+
+        beginTest ("one switch logs every instance");
+        {
+            Loopo2Processor a, b;
+            a.getDiagnostics().setFolderForTesting (dir);
+            b.getDiagnostics().setFolderForTesting (dir);
+            expect (! DiagnosticLog::isAnyLogging());
+            expect (DiagnosticLog::setLoggingForAll (true));
+            expect (a.getDiagnostics().isLogging() && b.getDiagnostics().isLogging());
+            expect (a.getDiagnostics().getLogFile() != b.getDiagnostics().getLogFile());
+            expect (DiagnosticLog::isAnyLogging());
+            expect (DiagnosticLog::setLoggingForAll (false));
+            expect (! a.getDiagnostics().isLogging() && ! b.getDiagnostics().isLogging());
+        }
+
         dir.deleteRecursively();
     }
 };

@@ -64,18 +64,29 @@ Loopo2Editor::Loopo2Editor (Loopo2Processor& p)
     addChildComponent (outputsReadout);
     loadReadout.setColour (juce::Label::textColourId, juce::Colours::lightgrey);
     loadReadout.setTooltip ("Loopo2's own share of the audio deadline: time spent in this plugin's audio "
-                            "callback / the block's duration (avg, and peak over the last second). "
+                            "callback / the block's duration: average, peak over the last half second, and "
+                            "the highest (max) since this Loopo2 was created. "
                             "'over budget' counts blocks where Loopo2 alone took longer than the block. "
                             "Position jumps: times the host's position wasn't where the previous block "
                             "ended (cycle and locates do this; random jumps would be suspicious).");
     addChildComponent (loadReadout);
+    positionReadout.setColour (juce::Label::textColourId, juce::Colours::lightgrey);
+    positionReadout.setTooltip ("Checks the host's beat position against the sample count while playing. "
+                                "Step error: how far a block started from where the last one ended, now and the "
+                                "worst since this Loopo2 was created (0 is perfect; jumps aren't included). "
+                                "Uneven: blocks more than 0.02 samples off; a number that keeps climbing in steady "
+                                "playback would be heard as distortion. "
+                                "v1 offset: how far from here v1 would be in a 4-beat loop; it works from the "
+                                "sample position and tempo, so it's far off after a tempo change.");
+    addChildComponent (positionReadout);
 
-    logButton.setTooltip ("Write this instance's diagnostic log: the last minute or so of audio blocks "
-                          "(kept in memory all the time), then everything from now on, until you turn it off. "
-                          "Turn it on right after a glitch. Logs older than 2 days are deleted.");
+    logButton.setTooltip ("Write the diagnostic logs of every Loopo2 in the project, one file each: the last "
+                          "minute or so of audio blocks (kept in memory all the time), then everything from "
+                          "now on, until you turn it off. Turn it on right after a glitch, from any Loopo2 "
+                          "window. Logs older than 2 days are deleted.");
     logButton.onClick = [this]
     {
-        if (! loopo.getDiagnostics().setLogging (logButton.getToggleState()))
+        if (! DiagnosticLog::setLoggingForAll (logButton.getToggleState()))
             logFileLabel.setText ("Couldn't create a log file in /tmp/loopo2-logs", juce::dontSendNotification);
         updateLogControls();
     };
@@ -147,6 +158,7 @@ void Loopo2Editor::resized()
         logFileLabel.setBounds (firstRow);
         outputsReadout.setBounds (r.removeFromTop (22));
         loadReadout.setBounds (r.removeFromTop (22));
+        positionReadout.setBounds (r.removeFromTop (22));
     }
 
     auto bottom = r.removeFromBottom (24);
@@ -193,6 +205,7 @@ void Loopo2Editor::updateAdvancedVisibility()
     linearInterpolation.setVisible (advancedButton.getToggleState());
     outputsReadout.setVisible (advancedButton.getToggleState());
     loadReadout.setVisible (advancedButton.getToggleState());
+    positionReadout.setVisible (advancedButton.getToggleState());
     logButton.setVisible (kDiagnosticsCompiledIn && advancedButton.getToggleState());
     logFileLabel.setVisible (kDiagnosticsCompiledIn && advancedButton.getToggleState());
     updateLogControls();
@@ -449,16 +462,24 @@ void Loopo2Editor::timerCallback()
     if (loadReadout.isVisible() && ++loadReadoutTicks >= 15)
     {
         loadReadoutTicks = 0;
+        updateLogControls();    // another Loopo2's window may have switched logging on or off
         const auto s = loopo.takeAudioStats();
         loadReadout.setText (s.lastBlockSize == 0
                                  ? juce::String ("Audio load: no audio processed yet")
-                                 : "Audio load: " + juce::String (s.averageLoadPercent, 1) + "% avg, "
-                                       + juce::String (s.peakLoadPercent, 1) + "% peak; over budget: "
+                                 : "Load: " + juce::String (s.averageLoadPercent, 1) + "% avg, "
+                                       + juce::String (s.peakLoadPercent, 1) + "% peak, "
+                                       + juce::String (s.peakLoadEverPercent, 1) + "% max; over budget: "
                                        + juce::String (s.overBudgetBlocks) + "; block "
-                                       + juce::String (s.lastBlockSize) + "; position jumps: "
+                                       + juce::String (s.lastBlockSize) + "; jumps: "
                                        + juce::String (s.positionJumps) + "; stuck playhead: "
                                        + juce::String (s.stalePositions),
                              juce::dontSendNotification);
+        positionReadout.setText ("Beat vs samples: step error " + juce::String (s.positionErrorSamples, 3) + " now, "
+                                     + juce::String (s.worstPositionErrorSamples, 3) + " worst; uneven: "
+                                     + juce::String (s.unevenBlocks) + "; v1 offset: "
+                                     + (s.v1OffsetSamples.has_value() ? juce::String (*s.v1OffsetSamples, 1) + " samples"
+                                                                      : juce::String ("not played yet")),
+                                 juce::dontSendNotification);
     }
 }
 

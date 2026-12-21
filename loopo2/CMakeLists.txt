@@ -150,6 +150,21 @@ add_dependencies(loopo2-render Loopo2_AU Loopo2_VST3)
 loopo2_console_app(loopo2-compare
     Tools/compare/CompareMain.cpp)
 
+# Drives the AU through the raw AudioUnit API the way a DAW might (buses
+# pulled one by one, odd block sizes, repeated or frozen positions, reset,
+# other threads) and checks the audio. See Tools/hostsim/HostSimMain.cpp.
+loopo2_console_app(loopo2-hostsim
+    Tools/hostsim/HostSimMain.cpp
+    Tools/render/AuRegistration.cpp)
+target_compile_definitions(loopo2-hostsim PRIVATE
+    LOOPO2_PLUGIN_CODE="${LOOPO2_PLUGIN_CODE}"
+    "LOOPO2_BUILT_AU=\"$<TARGET_BUNDLE_DIR:Loopo2_AU>\"")
+add_dependencies(loopo2-hostsim Loopo2_AU)
+# Drives the built AU the way a host might (frozen or jittery positions, buses
+# pulled separately, changing block sizes, reset, state calls from another
+# thread...) and checks the output for breaks. See the top of HostSimMain.cpp.
+add_test(NAME hostsim-au COMMAND loopo2-hostsim --plugin dev)
+
 loopo2_console_app(loopo2-tests
     Tests/TestMain.cpp
     Tests/EngineTests.cpp
