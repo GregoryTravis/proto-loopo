@@ -12,9 +12,16 @@
 namespace loopo2
 {
 
-// Flip to false to compile the diagnostics out: no per-block recording, and
-// the editor hides its "Log" button.
-constexpr bool kDiagnosticsCompiledIn = true;
+// The glitch-hunting log. Set to false for real use (see
+// performance-config.md): no history buffer (no memory for it, nothing
+// recorded per audio block or per event), no log files, and the editor hides
+// its "Log" switch. The Advanced readouts (load, position checks) stay.
+// (LOOPO2_DIAGNOSTICS=0 on the compiler command line does the same, for a
+// test build of the switched-off version.)
+#ifndef LOOPO2_DIAGNOSTICS
+ #define LOOPO2_DIAGNOSTICS 1
+#endif
+constexpr bool kDiagnosticsCompiledIn = LOOPO2_DIAGNOSTICS != 0;
 
 // A per-instance diagnostic log, for chasing glitches that can't be
 // reproduced on demand.

@@ -37,8 +37,10 @@ namespace
 }
 
 DiagnosticLog::DiagnosticLog()
-    : slots (std::make_unique<Slot[]> ((size_t) kCapacity))
 {
+    if constexpr (! kDiagnosticsCompiledIn)
+        return;
+    slots = std::make_unique<Slot[]> ((size_t) kCapacity);
     std::lock_guard<std::mutex> lock (registryLock());
     registry().push_back (this);
 }
@@ -55,6 +57,8 @@ DiagnosticLog::~DiagnosticLog()
 
 bool DiagnosticLog::setLoggingForAll (bool shouldLog)
 {
+    if constexpr (! kDiagnosticsCompiledIn)
+        return ! shouldLog;
     // Instances are created and destroyed on the message thread, which is
     // also the only caller, so the list can't change under us.
     std::vector<DiagnosticLog*> all;
@@ -85,6 +89,8 @@ std::uint32_t DiagnosticLog::currentThreadTag() noexcept
 
 void DiagnosticLog::recordBlock (const Block& block) noexcept
 {
+    if constexpr (! kDiagnosticsCompiledIn)
+        return;
     // Single producer (the host calls one instance's processBlock from one
     // thread at a time). Seqlock-style: mark the slot invalid, write it, then
     // publish its number; the reader checks the number before and after copying.
@@ -99,6 +105,8 @@ void DiagnosticLog::recordBlock (const Block& block) noexcept
 
 bool DiagnosticLog::readSlot (std::uint64_t number, Block& out) const noexcept
 {
+    if (slots == nullptr)
+        return false;
     const auto& slot = slots[(size_t) ((number - 1) % (std::uint64_t) kCapacity)];
     if (slot.seq.load (std::memory_order_acquire) != number)
         return false;
@@ -119,6 +127,8 @@ void DiagnosticLog::addEvent (const juce::String& text)
 
 void DiagnosticLog::setTrackName (const juce::String& name)
 {
+    if constexpr (! kDiagnosticsCompiledIn)
+        return;
     {
         std::lock_guard<std::mutex> lock (eventLock);
         if (trackName == name)
@@ -130,6 +140,8 @@ void DiagnosticLog::setTrackName (const juce::String& name)
 
 void DiagnosticLog::setInstanceDescription (const juce::String& d)
 {
+    if constexpr (! kDiagnosticsCompiledIn)
+        return;
     std::lock_guard<std::mutex> lock (eventLock);
     description = d;
 }
@@ -142,6 +154,8 @@ juce::File DiagnosticLog::getLogFile() const
 //==============================================================================
 bool DiagnosticLog::setLogging (bool shouldLog)
 {
+    if constexpr (! kDiagnosticsCompiledIn)
+        return ! shouldLog;
     if (shouldLog == isLogging())
         return true;
 

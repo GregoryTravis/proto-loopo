@@ -23,6 +23,9 @@
 #   ./build.sh --auval         run Apple's AU validator (auval -strict) on the
 #                              *installed* plugin of this identity (auval can't
 #                              see uninstalled AUs); combine with --install
+#   ./build.sh --no-diagnostics  build with the glitch log compiled out (as if
+#                              kDiagnosticsCompiledIn were false), into <dir>-nodiag/
+#                              (see performance-config.md)
 #   ./build.sh --xcode         generate an Xcode project in build-xcode/ (doesn't build)
 #
 # Outputs: <dir>/Loopo2_artefacts/<Config>/{AU,VST3,Standalone}/
@@ -38,6 +41,7 @@ RUN_TESTS=0
 RUN_AUVAL=0
 INSTALL=OFF
 ARCHS=arm64
+EXTRA_CXX_FLAGS=
 
 for arg in "$@"; do
   case "$arg" in
@@ -48,6 +52,7 @@ for arg in "$@"; do
     --auval)   RUN_AUVAL=1 ;;
     --intel)   ARCHS=x86_64 ;;
     --universal) ARCHS="arm64;x86_64" ;;
+    --no-diagnostics) EXTRA_CXX_FLAGS="-DLOOPO2_DIAGNOSTICS=0"; NODIAG=1 ;;
     --xcode)
       cmake -S . -B build-xcode -G Xcode -DLOOPO2_IDENTITY=dev
       echo "Open build-xcode/Loopo2.xcodeproj"
@@ -67,6 +72,7 @@ if [ "$(uname -m)" = arm64 ]; then
   done
 fi
 
+if [ "${NODIAG:-0}" = 1 ]; then DIR="$DIR-nodiag"; fi
 if [ "$IDENTITY" = release ]; then NAME=Loopo2; CODE=Lop2; else NAME=Loopo2Dev; CODE=Lp2D; fi
 
 
@@ -79,7 +85,7 @@ if [ "$INSTALL" = ON ] && pgrep -qf '/Logic Pro[^/]*\.app/Contents/MacOS/'; then
 fi
 
 cmake -S . -B "$DIR" -G Ninja -DCMAKE_BUILD_TYPE="$CONFIG" -DLOOPO2_IDENTITY="$IDENTITY" \
-      -DLOOPO2_INSTALL="$INSTALL" -DCMAKE_OSX_ARCHITECTURES="$ARCHS"
+      -DLOOPO2_INSTALL="$INSTALL" -DCMAKE_OSX_ARCHITECTURES="$ARCHS" -DCMAKE_CXX_FLAGS="$EXTRA_CXX_FLAGS"
 cmake --build "$DIR"
 
 echo "== Built $NAME ($CONFIG, $ARCHS):"

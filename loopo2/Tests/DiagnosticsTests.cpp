@@ -36,6 +36,22 @@ public:
 
     void runTest() override
     {
+        if constexpr (! kDiagnosticsCompiledIn)
+        {
+            beginTest ("diagnostics switched off: nothing to log, and nothing breaks");
+            Loopo2Processor p;
+            p.prepareToPlay (44100.0, 256);
+            juce::AudioBuffer<float> buffer (p.getTotalNumOutputChannels(), 256);
+            juce::MidiBuffer midi;
+            p.processBlock (buffer, midi);
+            expect (! p.getDiagnostics().setLogging (true), "can't switch logging on");
+            expect (! DiagnosticLog::setLoggingForAll (true));
+            expect (! DiagnosticLog::isAnyLogging());
+            std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+            ed.reset();
+            return;
+        }
+
         const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
                              .getChildFile ("loopo2-diag-tests-" + juce::String (juce::Random::getSystemRandom().nextInt()));
         const auto ticksPerMs = juce::Time::getHighResolutionTicksPerSecond() / 1000;
