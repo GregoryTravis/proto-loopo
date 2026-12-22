@@ -186,7 +186,7 @@ public:
             const double beatsPerSample = 120.0 / 60.0 / 44100.0;
             for (int i = 0; i < 6; ++i)
             {
-                const double error = i == 3 ? 1.0 : 0.0;            // block 3: one sample late
+                const double error = i == 3 ? 3.0 : 0.0;            // block 3: three samples late
                 head.samples = i * 256.0;
                 head.ppq = (head.samples + error) * beatsPerSample;
                 head.hostNs = (juce::uint64) (1000000 + (i + (i == 5 ? 4 : 0)) * 256.0 / 44100.0 * 1.0e9);   // block 5: host time skips
@@ -210,17 +210,22 @@ public:
             };
             expectEquals (field (1, "pos_err_smp"), juce::String ("0.000"));
             expect (! field (1, "flags").contains ("DRIFT"), b[1]);
-            expectEquals (field (3, "pos_err_smp"), juce::String ("1.000"));
+            expectEquals (field (3, "pos_err_smp"), juce::String ("3.000"));
             expect (field (3, "flags").contains ("DRIFT") && ! field (3, "flags").contains ("JUMP"), b[3]);
-            expectEquals (field (4, "pos_err_smp"), juce::String ("-1.000"), "and back");
+            expectEquals (field (4, "pos_err_smp"), juce::String ("-3.000"), "and back");
             expect (field (4, "flags").contains ("RESET") && field (4, "flags").contains ("BYPASS"), b[4]);
             expect (field (5, "flags").contains ("HOSTSKIP"), b[5]);
             expect (! field (4, "flags").contains ("HOSTSKIP"), b[4]);
             expectEquals (field (2, "note_off"), juce::String ("1"));
-            expectEquals (field (1, "src"), juce::String ("H"));
-            expectWithinAbsoluteError (field (3, "engine_beat").getDoubleValue(), 769.0 * beatsPerSample, 1e-8);
+            expectEquals (field (0, "src"), juce::String ("H"), "starts by snapping to the host");
+            expectEquals (field (1, "src"), juce::String ("C"), "then counts samples");
+            // Within the tolerance: Loopo2 carries on counting and the log
+            // shows how far the host was.
+            expectEquals (field (3, "src"), juce::String ("C"));
+            expectWithinAbsoluteError (field (3, "engine_beat").getDoubleValue(), 768.0 * beatsPerSample, 1e-8);
+            expectEquals (field (3, "host_off_smp"), juce::String ("3.000"));
             // ppq is written precisely enough to see one sample (0.0000454 beat).
-            expectWithinAbsoluteError (field (3, "ppq").getDoubleValue(), 769.0 * beatsPerSample, 1e-8);
+            expectWithinAbsoluteError (field (3, "ppq").getDoubleValue(), 771.0 * beatsPerSample, 1e-8);
             p.getDiagnostics().setLogging (false);
         }
 

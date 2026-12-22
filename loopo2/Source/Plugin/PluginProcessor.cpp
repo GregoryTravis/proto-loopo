@@ -158,6 +158,9 @@ Loopo2Processor::AudioStats Loopo2Processor::takeAudioStats()
     s.positionErrorSamples = (double) lastPositionError.load (std::memory_order_relaxed);
     s.worstPositionErrorSamples = (double) worstPositionError.load (std::memory_order_relaxed);
     s.unevenBlocks = unevenBlocks.load (std::memory_order_relaxed);
+    s.hostOffsetSamples = (double) lastHostOffset.load (std::memory_order_relaxed);
+    s.worstHostOffsetSamples = (double) worstHostOffset.load (std::memory_order_relaxed);
+    s.resyncs = resyncs.load (std::memory_order_relaxed);
     if (const auto v1 = v1Offset.load (std::memory_order_relaxed); ! std::isnan (v1))
         s.v1OffsetSamples = (double) v1;
     return s;
@@ -299,6 +302,16 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     if (jumped)
         positionJumps.fetch_add (1, std::memory_order_relaxed);
 
+    const float hostOffsetSamples = (float) juce::jlimit (-1.0e9, 1.0e9, engine.getTransport().getHostOffsetBeats()
+                                                                       / engine.getTransport().getBeatsPerSample());
+    if (engine.getTransport().countedWithHost())
+    {
+        lastHostOffset.store (hostOffsetSamples, std::memory_order_relaxed);
+        if (std::abs (hostOffsetSamples) > worstHostOffset.load (std::memory_order_relaxed))
+            worstHostOffset.store (std::abs (hostOffsetSamples), std::memory_order_relaxed);
+    }
+    resyncs.store (engine.getTransport().getResyncCount(), std::memory_order_relaxed);
+
     if (hasPositionError && ! jumped && ! wasStale)
     {
         const float size = std::abs (positionErrorSamples);
@@ -347,6 +360,7 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
                                     | (wasStale ? DiagnosticLog::stale : 0)
                                     | (jumped ? DiagnosticLog::jump : 0)
                                     | (engine.getTransport().usedHostPosition() ? 0 : DiagnosticLog::freeRun)
+                                    | (engine.getTransport().countedWithHost() ? DiagnosticLog::counted : 0)
                                     | (hostTimeNs.has_value() ? DiagnosticLog::hasHostTime : 0));
         rec.noteOns = (std::uint8_t) juce::jmin (255, noteOns);
         rec.noteOffs = (std::uint8_t) juce::jmin (255, noteOffs);
@@ -355,6 +369,7 @@ void Loopo2Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         rec.hasPositionError = hasPositionError;
         rec.positionErrorSamples = positionErrorSamples;
         rec.engineBeat = engine.getTransport().getBlockStartBeat();
+        rec.hostOffsetSamples = hostOffsetSamples;
         rec.hostTimeNs = (std::int64_t) hostTimeNs.value_or (0);
         diagnostics.recordBlock (rec);
     }

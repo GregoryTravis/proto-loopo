@@ -23,6 +23,8 @@ void TransportTracker::reset()
     blockStartBeat = 0.0;
     freeRunBeat = 0.0;
     haveLastHostPosition = false;
+    followingHost = false;
+    hostOffsetBeats = 0.0;
     beatsPerSample = bpm / 60.0 / sampleRate;
 }
 
@@ -37,6 +39,30 @@ void TransportTracker::beginBlock (const TransportInfo& info, int numSamples)
 
     bool hostPositionUsed = false;
     bool snapped = false;
+    bool countedOn = false;
+    bool usedPpq = false;
+    hostOffsetBeats = 0.0;
+    const double tolerance = std::max (kSnapToleranceSamples * beatsPerSample, 2.0 * kHostPpqStep);
+
+    // Count on from the last block if the host agrees to within the
+    // tolerance; otherwise go where the host says.
+    const auto follow = [&] (double hostBeat)
+    {
+        hostOffsetBeats = hostBeat - freeRunBeat;
+        if (followingHost && std::abs (hostOffsetBeats) <= tolerance)
+        {
+            countedOn = true;      // start stays at freeRunBeat
+        }
+        else
+        {
+            if (followingHost)
+                ++resyncs;
+            start = hostBeat;
+            snapped = true;
+            hostOffsetBeats = 0.0;
+        }
+    };
+
     if (info.isPlaying)
     {
         if (info.ppqPosition.has_value() && isUsableBeat (*info.ppqPosition))
@@ -53,37 +79,38 @@ void TransportTracker::beginBlock (const TransportInfo& info, int numSamples)
             if (samePpq && numSamples > 0)
                 ++stalePositions;          // start stays at freeRunBeat: carry on
             else
-            {
-                start = ppq;
-                snapped = true;
-            }
+                follow (ppq);
             haveLastHostPosition = true;
             lastHostPpq = ppq;
             hostPositionUsed = true;
+            usedPpq = true;
         }
         else if (info.timeInSamples.has_value())
         {
             const auto fromSamples = (double) *info.timeInSamples * beatsPerSample;
             if (isUsableBeat (fromSamples))
             {
-                start = fromSamples;
-                snapped = true;
+                follow (fromSamples);
+                hostPositionUsed = true;
             }
         }
     }
 
-    if (! hostPositionUsed)
+    if (! usedPpq)
         haveLastHostPosition = false;
+    followingHost = hostPositionUsed;
 
     blockStartBeat = start;
     snappedToHost = snapped;
+    counted = countedOn;
     freeRunBeat = start + (double) juce::jmax (0, numSamples) * beatsPerSample;
 
     // Keep free-running positions from growing without bound (precision).
     // Wrapping by a multiple of every loop period (4 beats / speed, speeds are
     // powers of two down to 1/16) keeps all phases unchanged.
     constexpr double wrapBeats = 4.0 * 16.0 * 1024.0;
-    if (std::abs (freeRunBeat) > wrapBeats * 4.0)
+    // (Not while following the host: its position doesn't wrap.)
+    if (! followingHost && std::abs (freeRunBeat) > wrapBeats * 4.0)
         freeRunBeat = std::fmod (freeRunBeat, wrapBeats);
 }
 

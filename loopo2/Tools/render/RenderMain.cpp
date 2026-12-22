@@ -49,6 +49,7 @@ Plugin state:
   --save-state FILE      write the resulting state (a .loopo2 preset)
 
 Rendering:
+  --ppq-grid N           report ppq rounded up to 1/N beat, like Logic (N = 15360)
   --out FILE             output WAV
   --buses N              stereo buses to write: 1 = main only, 15 = all (default 1)
   --sr RATE              sample rate (default 44100)
@@ -238,7 +239,7 @@ int main (int argc, char* argv[])
     std::vector<std::pair<int, juce::File>> loopDirs;
     std::vector<std::pair<int, int>> routes, speeds;
     int globalSpeedIndex = -1;
-    double startBeat = -4.0, seconds = -1.0, tail = 1.0, sampleRate = 44100.0, noMidiBpm = 120.0;
+    double startBeat = -4.0, seconds = -1.0, tail = 1.0, sampleRate = 44100.0, noMidiBpm = 120.0, ppqGrid = 0.0;
     int block = 512, buses = 1, bits = 32;
     bool stopped = false;
     bool verbose = false, requireAudio = false, bench = false, holdAll = false;
@@ -286,6 +287,7 @@ int main (int argc, char* argv[])
         else if (a == "--buses")        buses = next().getIntValue();
         else if (a == "--bits")         bits = next().getIntValue();
         else if (a == "--bpm")          noMidiBpm = next().getDoubleValue();
+        else if (a == "--ppq-grid")     ppqGrid = next().getDoubleValue();
         else if (a == "--stopped")      stopped = true;
         else if (a == "--verbose")      verbose = true;
         else if (a == "--require-audio") requireAudio = true;
@@ -687,7 +689,8 @@ int main (int argc, char* argv[])
         const double beat = timeline.beatAtSeconds (t);
         juce::AudioPlayHead::PositionInfo info;
         info.setIsPlaying (! stopped);
-        info.setPpqPosition (beat);
+        // Logic 10.7.7 reports ppq rounded up to 1/15360 beat (seen in its logs).
+        info.setPpqPosition (ppqGrid > 0.0 ? std::ceil (beat * ppqGrid - 1.0e-9) / ppqGrid : beat);
         info.setTimeInSamples ((juce::int64) std::llround (t * sampleRate));
         info.setTimeInSeconds (t);
         // Tempo from the middle of the block: blocks are split at tempo

@@ -290,7 +290,7 @@ public:
             expect (silent.getMagnitude (0, 256) == 0.0f);
         }
 
-        beginTest ("every block snaps to the host's position: beats line up exactly");
+        beginTest ("a host far from the sample count gets snapped to: beats line up exactly");
         {
             // The host's tempo drops from 120 to 60 bpm 100 samples into a
             // block, which it can't express. The next block must start exactly
@@ -321,6 +321,54 @@ public:
             // A relocation lands exactly too.
             auto out = rig.render (512, EngineRig::playingAt (37.0, 120.0));
             expectWithinAbsoluteError ((double) out.getSample (0, 0), frac (37.0 / 4.0), 1e-4);
+        }
+
+        beginTest ("Logic's rounded positions: counts samples, no per-block wobble, no re-syncs");
+        {
+            // Logic 10.7.7 reports ppq rounded up to 1/15360 beat. Snapping
+            // to that every block would start each block up to a sample and a
+            // half early or late.
+            for (double bpm : { 120.0, 61.0, 20.0 })
+            {
+                EngineRig rig (kSr);
+                rig.table.slots[48].sample = rampLoop();
+                const double bps = bpm / 60.0 / kSr;
+                double prevEnd = 0.0;
+                bool smooth = true;
+                for (int b = 0; b < 200; ++b)
+                {
+                    const double trueBeat = 3.0 + b * 1000 * bps;
+                    rig.render (1000, EngineRig::playingAt (std::ceil (trueBeat * 15360.0 - 1e-9) / 15360.0, bpm),
+                                b == 0 ? EngineRig::noteOn (48) : juce::MidiBuffer());
+                    const double start = rig.engine.getTransport().getBlockStartBeat();
+                    if (b > 0)
+                        smooth = smooth && std::abs (start - prevEnd) < 1e-9;
+                    prevEnd = start + 1000 * bps;
+                    expect (std::abs (start - trueBeat) <= 2.0 / 15360.0 + 1e-9, "stays within the host's rounding");
+                }
+                expect (smooth, "every block starts where the last ended, at " + juce::String (bpm) + " bpm");
+                expectEquals (rig.engine.getTransport().getResyncCount(), 0);
+            }
+        }
+
+        beginTest ("a tempo ramp the host can't express: the offset stays bounded");
+        {
+            // The host's tempo rises smoothly; it reports the start-of-block
+            // tempo. Counting at that tempo falls behind; re-syncs keep the
+            // offset within the tolerance.
+            EngineRig rig (kSr);
+            rig.table.slots[48].sample = rampLoop();
+            double beat = 0.0;
+            double worst = 0.0;
+            for (int b = 0; b < 300; ++b)
+            {
+                const double bpmStart = 100.0 + b * 0.2, bpmEnd = 100.0 + (b + 1) * 0.2;
+                rig.render (512, EngineRig::playingAt (beat, bpmStart), b == 0 ? EngineRig::noteOn (48) : juce::MidiBuffer());
+                worst = std::max (worst, std::abs (rig.engine.getTransport().getBlockStartBeat() - beat) * kSr * 60.0 / bpmStart);
+                beat += 512.0 * 0.5 * (bpmStart + bpmEnd) / 60.0 / kSr;
+            }
+            expect (worst <= TransportTracker::kSnapToleranceSamples + 1e-6, "worst " + juce::String (worst) + " samples");
+            expect (rig.engine.getTransport().getResyncCount() > 0, "re-synced along the way");
         }
 
         beginTest ("random tempos, positions, block sizes and speeds: always finite and in range");

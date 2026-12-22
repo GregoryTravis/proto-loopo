@@ -71,11 +71,14 @@ Loopo2Editor::Loopo2Editor (Loopo2Processor& p)
                             "ended (cycle and locates do this; random jumps would be suspicious).");
     addChildComponent (loadReadout);
     positionReadout.setColour (juce::Label::textColourId, juce::Colours::lightgrey);
-    positionReadout.setTooltip ("Checks the host's beat position against the sample count while playing. "
-                                "Step error: how far a block started from where the last one ended, now and the "
-                                "worst since this Loopo2 was created (0 is perfect; jumps aren't included). "
-                                "Uneven: blocks more than 0.02 samples off; a number that keeps climbing in steady "
-                                "playback would be heard as distortion. "
+    positionReadout.setTooltip ("Checks the host's beat position against the sample count while playing (all in samples). "
+                                "Host step: how far the host's position for a block is from where the last block "
+                                "ended, now and the worst since this Loopo2 was created (jumps aren't included). "
+                                "Logic rounds its position, so up to about 1.4 at 120 bpm is normal. "
+                                "Uneven: blocks more than 2 off. "
+                                "Loopo2 vs host: Loopo2 counts samples and only re-syncs to the host when they're more "
+                                "than 4 apart (more at very slow tempos); this is how far apart they are. "
+                                "Re-syncs: how often that happened while playing; in steady playback it shouldn't grow. "
                                 "v1 offset: how far from here v1 would be in a 4-beat loop; it works from the "
                                 "sample position and tempo, so it's far off after a tempo change.");
     addChildComponent (positionReadout);
@@ -474,9 +477,12 @@ void Loopo2Editor::timerCallback()
                                        + juce::String (s.positionJumps) + "; stuck playhead: "
                                        + juce::String (s.stalePositions),
                              juce::dontSendNotification);
-        positionReadout.setText ("Beat vs samples: step error " + juce::String (s.positionErrorSamples, 3) + " now, "
-                                     + juce::String (s.worstPositionErrorSamples, 3) + " worst; uneven: "
-                                     + juce::String (s.unevenBlocks) + "; v1 offset: "
+        positionReadout.setText ("Host step " + juce::String (s.positionErrorSamples, 2) + " / "
+                                     + juce::String (s.worstPositionErrorSamples, 2) + " worst; uneven: "
+                                     + juce::String (s.unevenBlocks) + "; Loopo2 vs host "
+                                     + juce::String (s.hostOffsetSamples, 2) + " / "
+                                     + juce::String (s.worstHostOffsetSamples, 2) + " worst; re-syncs: "
+                                     + juce::String (s.resyncs) + "; v1 offset: "
                                      + (s.v1OffsetSamples.has_value() ? juce::String (*s.v1OffsetSamples, 1) + " samples"
                                                                       : juce::String ("not played yet")),
                                  juce::dontSendNotification);

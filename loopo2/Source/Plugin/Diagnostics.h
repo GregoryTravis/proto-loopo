@@ -46,6 +46,7 @@ public:
         jump     = 8,    // playing, and the position wasn't where the last block ended
         freeRun  = 16,   // the engine did not take this block's position from the host
         hasHostTime = 32,
+        counted  = 64,   // counted on from the last block; the host agreed (within a few samples)
     };
 
     // What the audio thread records for each block.
@@ -66,6 +67,7 @@ public:
         std::uint8_t noteOns = 0, noteOffs = 0;   // in this block's MIDI (capped at 255)
         std::uint8_t resets = 0;                  // host reset() calls since the previous block
         std::uint8_t bypassedBlocks = 0;          // blocks the host ran bypassed since the previous block
+        float hostOffsetSamples = 0.0f;           // host position minus the engine's, in samples
         bool hasPositionError = false;
         float positionErrorSamples = 0.0f;        // host ppq minus where the last block ended, in samples
         double engineBeat = 0.0;                  // the beat the engine actually started this block at

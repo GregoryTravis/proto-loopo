@@ -245,7 +245,9 @@ void DiagnosticLog::writeHeader (juce::OutputStream& out)
       << "#   notes (sounding), peak (largest output sample),\n"
       << "#   pos_err_smp: host ppq minus where the previous block ended, in samples (playing blocks only;\n"
       << "#     0 = perfectly continuous; a steady non-zero value every block = position jitter = distortion),\n"
-      << "#   src: H = this block's position was taken from the host, F = free-run / carried on,\n"
+      << "#   src: H = snapped to the host's position, C = counted on from the last block (the host agreed\n"
+      << "#     to within a few samples), F = free-run / carried on,\n"
+      << "#   host_off_smp: host position minus where Loopo2 started the block, in samples,\n"
       << "#   engine_beat: the beat Loopo2 actually started the block at,\n"
       << "#   host_dt_ms: host render timestamp minus the previous block's (empty if the host gives none);\n"
       << "#     normally equals the previous block's length,\n"
@@ -254,13 +256,13 @@ void DiagnosticLog::writeHeader (juce::OutputStream& out)
       << "#   SLOW load over 100%, GAP gap over 3x the previous block's duration and 20 ms,\n"
       << "#   STALE host said playing but repeated its position (Loopo2 carried on),\n"
       << "#   JUMP position not where the last block ended (by more than 0.01 beat; cycle and locate do this),\n"
-      << "#   DRIFT a smaller position error (over 0.02 sample), HOSTSKIP host_dt over 1.5x the previous block,\n"
+      << "#   DRIFT a smaller position error (over 2 samples; Logic's own rounding is up to 1.4 at 120 bpm), HOSTSKIP host_dt over 1.5x the previous block,\n"
       << "#   THREAD a different host thread than the previous block, SIZE block size changed,\n"
       << "#   RESET the host called reset since the previous block, BYPASS it ran us bypassed in between,\n"
       << "#   PLAY / STOP the playing flag changed.\n"
       << "# E lines: time, event text.\n"
       << "kind,time,gap_ms,dur_us,load_pct,samples,playing,ppq,sample_time,bpm,midi,notes,peak,"
-         "pos_err_smp,src,engine_beat,host_dt_ms,note_on,note_off,thread,flags\n";
+         "pos_err_smp,src,host_off_smp,engine_beat,host_dt_ms,note_on,note_off,thread,flags\n";
     out.writeText (h, false, false, nullptr);
     bytesWritten += h.getNumBytesAsUTF8();
 }
@@ -296,7 +298,7 @@ juce::String DiagnosticLog::formatBlock (const Block& b, const Block* previous)
     if (loadPct > 100.0)                    flags << "SLOW ";
     if (b.flags & Flags::stale)             flags << "STALE ";
     if (b.flags & Flags::jump)              flags << "JUMP ";
-    else if (b.hasPositionError && ! (b.flags & Flags::stale) && std::abs (b.positionErrorSamples) > 0.02f)
+    else if (b.hasPositionError && ! (b.flags & Flags::stale) && std::abs (b.positionErrorSamples) > 2.0f)
                                             flags << "DRIFT ";
     if (b.resets > 0)                       flags << "RESET ";
     if (b.bypassedBlocks > 0)               flags << "BYPASS ";
@@ -308,7 +310,8 @@ juce::String DiagnosticLog::formatBlock (const Block& b, const Block* previous)
          << juce::String (b.bpm, 2) << ',' << (int) b.midiEvents << ',' << (int) b.notesSounding << ','
          << juce::String (b.peak, 3) << ','
          << (b.hasPositionError ? juce::String (b.positionErrorSamples, 3) : juce::String()) << ','
-         << ((b.flags & Flags::freeRun) ? 'F' : 'H') << ',' << juce::String (b.engineBeat, 9) << ',' << hostDt << ','
+         << ((b.flags & Flags::counted) ? 'C' : (b.flags & Flags::freeRun) ? 'F' : 'H') << ','
+         << juce::String (b.hostOffsetSamples, 3) << ',' << juce::String (b.engineBeat, 9) << ',' << hostDt << ','
          << (int) b.noteOns << ',' << (int) b.noteOffs
          << ",T" << threadIt->second << ',' << flags.trimEnd() << '\n';
     return line;

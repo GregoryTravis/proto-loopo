@@ -754,8 +754,19 @@ std::vector<Scenario> makeScenarios()
             if (block >= 50)
                 b.ppq += (rng.nextDouble() * 2.0 - 1.0) * kBeatsPerSample;
         });
-        // v1 reads the timeline sample, which this scenario leaves exact.
-        report (ctx, sc.name, sc.what, r, ctx.isV1 ? 0 : -1, 0);
+        // v1 reads the timeline sample, which this scenario leaves exact; v2
+        // counts samples and ignores errors this small.
+        report (ctx, sc.name, sc.what, r, 0, 0);
+    } });
+
+    s.push_back ({ "ppq-rounded-up-15360", "reported ppq is rounded up to 1/15360 beat (what Logic 10.7.7 does)", [] (Context& ctx, const Scenario& sc)
+    {
+        auto r = run (ctx, 200, 512, [] (int block, double, BlockSpec& b)
+        {
+            if (block >= 50)
+                b.ppq = std::ceil (b.ppq * 15360.0 - 1.0e-9) / 15360.0;
+        });
+        report (ctx, sc.name, sc.what, r, 0, 0);
     } });
 
     s.push_back ({ "ppq-rounded-960", "reported ppq is rounded to 1/960 beat (a host with tick resolution)", [] (Context& ctx, const Scenario& sc)

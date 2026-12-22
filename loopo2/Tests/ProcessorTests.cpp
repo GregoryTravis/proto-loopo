@@ -310,24 +310,32 @@ public:
             expectEquals (s.unevenBlocks, 0);
             expect (! s.v1OffsetSamples.has_value(), "no sample time from this host");
 
-            head.ppq += 2.0 / 24000.0;              // 2 samples late (24000 per beat)
+            expectEquals (s.resyncs, 0);
+            head.ppq += 3.0 / 24000.0;              // the host is 3 samples late (24000 per beat)
             p.processBlock (buffer, midi);
             s = p.takeAudioStats();
-            expectWithinAbsoluteError (s.positionErrorSamples, 2.0, 0.001);
+            expectWithinAbsoluteError (s.positionErrorSamples, 3.0, 0.001);
             expectEquals (s.unevenBlocks, 1);
             expectEquals (s.positionJumps, 0);
+            expectWithinAbsoluteError (s.hostOffsetSamples, 3.0, 0.001, "Loopo2 kept counting");
+            expectEquals (s.resyncs, 0);
             head.ppq += 0.02;
             p.processBlock (buffer, midi);
             s = p.takeAudioStats();
             expectWithinAbsoluteError (s.positionErrorSamples, 0.0, 0.001);
-            expectWithinAbsoluteError (s.worstPositionErrorSamples, 2.0, 0.001, "the worst stays");
+            expectWithinAbsoluteError (s.worstPositionErrorSamples, 3.0, 0.001, "the worst stays");
             expectEquals (s.unevenBlocks, 1);
+            expectWithinAbsoluteError (s.worstHostOffsetSamples, 3.0, 0.001);
+            head.ppq += 0.02 + 10.0 / 24000.0;      // 10 more: past the tolerance
+            p.processBlock (buffer, midi);
+            expectEquals (p.takeAudioStats().resyncs, 1);
 
             head.ppq = 50.0;                        // a locate
             p.processBlock (buffer, midi);
             s = p.takeAudioStats();
             expectEquals (s.positionJumps, 1);
-            expectWithinAbsoluteError (s.worstPositionErrorSamples, 2.0, 0.001, "a jump isn't a step error");
+            expectEquals (s.resyncs, 2);
+            expectWithinAbsoluteError (s.worstPositionErrorSamples, 10.0, 0.001, "a jump isn't a step error");
             p.setPlayHead (nullptr);
         }
 

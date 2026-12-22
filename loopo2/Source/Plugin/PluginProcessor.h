@@ -185,12 +185,19 @@ public:
         double positionErrorSamples = 0.0;       // last block: ppq minus where the previous block ended
         double worstPositionErrorSamples = 0.0;  // largest (absolute) since the plugin was created
         int unevenBlocks = 0;                    // blocks off by more than kUnevenSamples
+        // Loopo2 counts samples and snaps only when the host is more than a
+        // few samples away (TransportTracker).
+        double hostOffsetSamples = 0.0;          // host minus Loopo2, last counted block
+        double worstHostOffsetSamples = 0.0;     // largest (absolute) since created
+        int resyncs = 0;                         // snaps while already playing along
         // Where v1 would be in a 4-beat loop (from the host's sample time and
         // tempo), minus where the beat position is. Empty until known.
         std::optional<double> v1OffsetSamples;
     };
     AudioStats takeAudioStats();   // message thread; resets the peak
-    static constexpr double kUnevenSamples = 0.02;
+    // Logic rounds its beat position to 1/15360 beat (1.4 samples at 120
+    // bpm), so smaller steps are normal there.
+    static constexpr double kUnevenSamples = 2.0;
 
     // v1's loop position minus v2's, in samples, the short way round the loop.
     static double v1LoopOffsetSamples (juce::int64 timeInSamples, double ppq, double bpm, double sampleRate) noexcept;
@@ -252,6 +259,8 @@ private:
     std::atomic<int> stalePositions { 0 };
     std::atomic<float> lastPositionError { 0.0f }, worstPositionError { 0.0f };
     std::atomic<int> unevenBlocks { 0 };
+    std::atomic<float> lastHostOffset { 0.0f }, worstHostOffset { 0.0f };
+    std::atomic<int> resyncs { 0 };
     std::atomic<float> v1Offset { std::numeric_limits<float>::quiet_NaN() };
     std::atomic<int> hostResets { 0 }, bypassedBlocks { 0 };   // since the last processBlock
     DiagnosticLog diagnostics;
